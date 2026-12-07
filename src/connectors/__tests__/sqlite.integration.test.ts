@@ -100,6 +100,33 @@ describe('SQLite Connector Integration Tests', () => {
   sqliteTest.createOffsetCountLimitTests();
 
   describe('SQLite-specific Features', () => {
+    it('should expose ATTACHed databases as schemas', async () => {
+      const auxPath = path.join(os.tmpdir(), `aux_${Date.now()}_${Math.random().toString(36).substr(2, 9)}.db`);
+      try {
+        await sqliteTest.connector.executeSQL(
+          `ATTACH DATABASE '${auxPath}' AS aux;
+           CREATE TABLE aux.items (id INTEGER PRIMARY KEY, label TEXT);
+           CREATE INDEX aux.items_label ON items (label);
+           CREATE VIEW aux.item_labels AS SELECT label FROM aux.items`,
+          {}
+        );
+
+        expect(await sqliteTest.connector.getSchemas()).toEqual(['main', 'aux']);
+        expect(await sqliteTest.connector.getTables('aux')).toEqual(['items']);
+        expect(await sqliteTest.connector.getViews('aux')).toEqual(['item_labels']);
+        expect(await sqliteTest.connector.getTables('main')).not.toContain('items');
+        expect(await sqliteTest.connector.getTables()).not.toContain('items');
+
+        const columns = await sqliteTest.connector.getTableSchema('items', 'aux');
+        expect(columns.map(column => column.column_name)).toEqual(['id', 'label']);
+        const indexes = await sqliteTest.connector.getTableIndexes('items', 'aux');
+        expect(indexes.map(index => index.index_name)).toContain('items_label');
+      } finally {
+        await sqliteTest.connector.executeSQL('DETACH DATABASE aux', {});
+        fs.rmSync(auxPath, { force: true });
+      }
+    });
+
     it('should include virtual and stored generated columns in table schemas', async () => {
       await sqliteTest.connector.executeSQL(`
         CREATE TABLE "line items" (
@@ -138,6 +165,33 @@ describe('SQLite Connector Integration Tests', () => {
         expect(columns.find(column => column.column_name === 'qty')?.column_default).toBe('1');
       } finally {
         await sqliteTest.connector.executeSQL('DROP TABLE "line items"', {});
+      }
+    });
+
+    it('should report a primary key column as nullable unless SQLite rejects NULL in it', async () => {
+      await sqliteTest.connector.executeSQL(`
+        CREATE TABLE pk_text (code TEXT PRIMARY KEY);
+        CREATE TABLE pk_pair (a INTEGER, b TEXT, PRIMARY KEY (a, b));
+        CREATE TABLE pk_rowid (id integer, PRIMARY KEY (id));
+        CREATE TABLE pk_without_rowid (code TEXT PRIMARY KEY) WITHOUT ROWID;
+        INSERT INTO pk_text VALUES (NULL);
+        INSERT INTO pk_pair VALUES (NULL, NULL);
+      `, {});
+
+      try {
+        const nullability = async (table: string) =>
+          (await sqliteTest.connector.getTableSchema(table, 'main')).map(
+            (column) => `${column.column_name}:${column.is_nullable}`
+          );
+        expect(await nullability('pk_text')).toEqual(['code:YES']);
+        expect(await nullability('pk_pair')).toEqual(['a:YES', 'b:YES']);
+        expect(await nullability('pk_rowid')).toEqual(['id:NO']);
+        expect(await nullability('pk_without_rowid')).toEqual(['code:NO']);
+      } finally {
+        await sqliteTest.connector.executeSQL(
+          'DROP TABLE pk_text; DROP TABLE pk_pair; DROP TABLE pk_rowid; DROP TABLE pk_without_rowid',
+          {}
+        );
       }
     });
 
