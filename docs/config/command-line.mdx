@@ -158,6 +158,27 @@ This page covers command-line flags and environment variables. For TOML configur
   </Warning>
 </ParamField>
 
+### `--oracle-thick`
+
+<ParamField path="--oracle-thick" type="boolean" env="DBHUB_ORACLE_THICK" default="false">
+  Run the Oracle driver (node-oracledb) in **Thick mode** instead of the default Thin mode. Env: `DBHUB_ORACLE_THICK` (`true` or `false`).
+
+  Thin mode is pure JavaScript and needs no Oracle software, but it cannot negotiate Oracle Native Network Encryption. A server that requires it rejects the connection with `NJS-533` / `ORA-12660`. Thick mode can, and requires [Oracle Instant Client](https://www.oracle.com/database/technologies/instant-client.html) on the library search path of the machine running DBHub.
+
+  ```bash
+  npx @bytebase/dbhub@latest --oracle-thick --dsn "oracle://app:secret@db.example.com:1521/PROD"
+
+  # Or through the environment, e.g. in an MCP client's `env` block
+  DBHUB_ORACLE_THICK=true npx @bytebase/dbhub@latest --config ./dbhub.toml
+  ```
+
+  <Note>
+  - The setting applies to **every Oracle source** in the process: node-oracledb cannot mix Thin and Thick connections, which is why this is a server option rather than a DSN or TOML source option.
+  - In Thick mode, `sslmode=require`/`verify-full`, `wallet_location`, `wallet_password` and `ssl_server_cert_dn` are rejected, since node-oracledb only enforces them in Thin mode.
+  - The Docker image and the MCP bundle do not include Instant Client.
+  </Note>
+</ParamField>
+
 ### `--dsn`
 
 <ParamField path="--dsn" type="string" env="DSN">
@@ -228,10 +249,13 @@ This page covers command-line flags and environment variables. For TOML configur
 
       <Note>
         The path is the **service name** (e.g. `FREEPDB1` on Oracle Database
-        Free). DBHub uses node-oracledb in Thin mode, so no Oracle Instant
-        Client is needed. `verify-full` validates the server certificate
-        against the system trust store; `sslrootcert` is not supported for
-        Oracle.
+        Free). DBHub uses node-oracledb in Thin mode by default, so no Oracle
+        Instant Client is needed. `verify-full` validates the server
+        certificate against the system trust store; `sslrootcert` is not
+        supported for Oracle. If the server requires Native Network Encryption
+        (`NJS-533` / `ORA-12660`), install Oracle Instant Client and start
+        DBHub with [`--oracle-thick`](#param-oracle-thick) (or
+        `DBHUB_ORACLE_THICK=true`) to use Thick mode.
       </Note>
     </Tab>
 
@@ -415,6 +439,14 @@ This page covers command-line flags and environment variables. For TOML configur
   </Warning>
 </ParamField>
 
+### `--version`
+
+`--version` (`-v`) prints the version and exits. It needs no DSN and connects to nothing.
+
+```bash
+npx @bytebase/dbhub@latest --version
+```
+
 ### SSH Tunnel Options
 
 SSH tunnel configuration for connecting to databases through bastion/jump hosts.
@@ -431,6 +463,7 @@ SSH tunnel configuration for connecting to databases through bastion/jump hosts.
 | `--ssh-proxy-jump` | `SSH_PROXY_JUMP` | string | ProxyJump hosts for multi-hop SSH. Format: `[user@]host[:port]` (comma-separated for chains) |
 | `--ssh-keepalive-interval` | `SSH_KEEPALIVE_INTERVAL` | number | Seconds between SSH keepalive packets (default: `0`, disabled). Set it when an idle tunnel is dropped by a firewall or NAT |
 | `--ssh-keepalive-count-max` | `SSH_KEEPALIVE_COUNT_MAX` | number | Missed keepalive responses tolerated before the tunnel is considered dead (default: `3`) |
+| `--ssh-host-key-fingerprint` | `SSH_HOST_KEY_FINGERPRINT` | string | Expected SHA256 fingerprint of the SSH server's host key, as printed by `ssh-keygen -lf` (comma-separated to allow several). The connection is refused unless the server presents a matching key. Default: not verified |
 
 **Examples:**
 
@@ -463,6 +496,11 @@ npx @bytebase/dbhub@latest --dsn "..." \
 export SSH_AUTH_SOCK="$HOME/Library/Group Containers/2BUA8C4S2C.com.1password/t/agent.sock"
 npx @bytebase/dbhub@latest --dsn "..." \
   --ssh-host bastion.example.com --ssh-user ubuntu
+
+# Pin the bastion's host key (refuse the tunnel if it presents any other key)
+npx @bytebase/dbhub@latest --dsn "..." \
+  --ssh-host bastion.example.com --ssh-user ubuntu --ssh-key ~/.ssh/id_ed25519 \
+  --ssh-host-key-fingerprint "SHA256:9MQTWZlOxP235yh4onUlID2jV4CXrhPlvrir7dxTNzE"
 ```
 
 <Note>
@@ -472,6 +510,7 @@ npx @bytebase/dbhub@latest --dsn "..." \
 - When `--ssh-host` is a plain alias (no dots, not an IP address), DBHub automatically resolves it from `~/.ssh/config`, reading the `HostName`, `User`, `IdentityFile`, and `ProxyJump` directives. Explicit flags always override values from the config file.
 - `ProxyJump` hops that are themselves `~/.ssh/config` aliases are resolved recursively — each hop uses its own `HostName`/`User`/`Port`/`IdentityFile` (and its own nested `ProxyJump`), matching how `ssh` connects. Cyclic `ProxyJump` chains are rejected with an error.
 - ProxyCommand is not supported (requires shell execution). Use ProxyJump instead.
+- Host key verification: by default DBHub accepts whatever host key the SSH server presents and logs its fingerprint (`SSH host key for ...: SHA256:... (not verified)`); `~/.ssh/known_hosts` is not read. Set `--ssh-host-key-fingerprint` / `SSH_HOST_KEY_FINGERPRINT` (or `ssh_host_key_fingerprint` in TOML) to pin it: the check runs during the handshake, before any password or key is offered, and a mismatch fails the connection. A malformed or empty value is a startup error — including an exported but empty `SSH_HOST_KEY_FINGERPRINT` — so a missing secret cannot silently turn verification off. Obtain the fingerprint from a trusted source, e.g. by running `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the server; `ssh-keyscan host | ssh-keygen -lf -` shows what the server presents now but proves nothing on its own. List several fingerprints, comma-separated, to cover multiple key types or a key rotation. Only the `--ssh-host` server is pinned; jump hosts in `--ssh-proxy-jump` are not checked (the tunnel to the pinned host runs end to end through them, but credentials offered to a jump host are not protected).
 - Path expansion for `~/` is supported in file paths.
 </Note>
 
@@ -484,6 +523,7 @@ npx @bytebase/dbhub@latest --dsn "..." \
 | `--host` | `DBHUB_HOST` | string | HTTP bind address (http transport only, default: `0.0.0.0`) |
 | `--allowed-hosts` | `DBHUB_ALLOWED_HOSTS` | string | Extra hostnames accepted in Host/Origin headers (http transport only, default: loopback + this machine) |
 | `--auth-token` | `DBHUB_AUTH_TOKEN` | string | Comma-separated bearer token(s) required on requests (http transport only, default: auth disabled) |
+| `--oracle-thick` | `DBHUB_ORACLE_THICK` | boolean | Run the Oracle driver in Thick mode; requires Oracle Instant Client (default: `false`) |
 | `--demo` | - | boolean | Use sample employee database |
 | `--id` | `ID` | string | Source ID for the DSN's database (default: `default`) |
 | `--config` | - | string | Path to TOML config file (not loaded unless given) |
@@ -504,3 +544,4 @@ npx @bytebase/dbhub@latest --dsn "..." \
 | `--ssh-proxy-jump` | `SSH_PROXY_JUMP` | string | ProxyJump hosts |
 | `--ssh-keepalive-interval` | `SSH_KEEPALIVE_INTERVAL` | number | Seconds between SSH keepalive packets (default: `0`, disabled) |
 | `--ssh-keepalive-count-max` | `SSH_KEEPALIVE_COUNT_MAX` | number | Missed keepalive responses before the tunnel is dropped (default: `3`) |
+| `--ssh-host-key-fingerprint` | `SSH_HOST_KEY_FINGERPRINT` | string | Expected SHA256 host key fingerprint(s) of the SSH server (default: not verified) |

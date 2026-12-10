@@ -5,6 +5,7 @@ import { fileURLToPath } from "url";
 
 import type { SSHTunnelConfig } from "../types/ssh.js";
 import { parseSSHConfig, looksLikeSSHAlias, getDefaultSSHConfigPath } from "../utils/ssh-config-parser.js";
+import { parseHostKeyFingerprints } from "../utils/ssh-host-key.js";
 import type { SourceConfig } from "../types/config.js";
 import { loadTomlConfig } from "./toml-loader.js";
 import {
@@ -506,6 +507,62 @@ function splitTokenList(value: string): string[] {
 }
 
 /**
+ * Resolve whether the Oracle connector runs node-oracledb in Thick mode
+ * (Oracle Instant Client) instead of the default Thin mode.
+ *
+ * Sources (highest priority first):
+ *   1. --oracle-thick (bare, or --oracle-thick=true|false)
+ *   2. DBHUB_ORACLE_THICK=true|false environment variable
+ *
+ * This is a server-level setting rather than a per-source one because
+ * node-oracledb cannot mix modes: the first Oracle pool fixes the mode for
+ * the whole process.
+ *
+ * An unrecognized value throws instead of falling back to Thin mode. The only
+ * symptom of a silently ignored `DBHUB_ORACLE_THICK=yes` would be the same
+ * NJS-533 the setting exists to fix. It throws rather than exits because the
+ * Oracle connector calls this on every connect, where a failure belongs to
+ * that source; startup calls it too, so a bad value is normally caught there.
+ */
+export function resolveOracleThick(): { thick: boolean; source: string } {
+  const args = parseCommandLineArgs();
+
+  // parseCommandLineArgs() turns an empty `--oracle-thick=` into "true" (or
+  // binds the token after it), so it would read as the bare flag. Check argv
+  // for it: a launch script that expands an unset variable there should get an
+  // error, not Thick mode.
+  if (process.argv.slice(2).includes("--oracle-thick=")) {
+    throw new Error('Invalid value for --oracle-thick: "". Use true or false.');
+  }
+
+  const cliValue = args["oracle-thick"];
+  if (cliValue !== undefined) {
+    return { thick: parseBooleanSetting("--oracle-thick", cliValue), source: "command line argument" };
+  }
+
+  const envValue = process.env.DBHUB_ORACLE_THICK?.trim();
+  if (envValue) {
+    return { thick: parseBooleanSetting("DBHUB_ORACLE_THICK", envValue), source: "environment variable" };
+  }
+
+  return { thick: false, source: "default" };
+}
+
+/** Parse an on/off setting, rejecting anything that is not clearly one or the other. */
+function parseBooleanSetting(label: string, value: string): boolean {
+  switch (value.trim().toLowerCase()) {
+    case "true":
+    case "1":
+      return true;
+    case "false":
+    case "0":
+      return false;
+    default:
+      throw new Error(`Invalid value for ${label}: "${value}". Use true or false.`);
+  }
+}
+
+/**
  * Resolve ID from command line args or environment variables
  * Returns ID or null if not provided
  */
@@ -661,6 +718,18 @@ export function resolveSSHConfig(): { config: SSHTunnelConfig; source: string } 
     sources.push("SSH_KEEPALIVE_COUNT_MAX from environment");
   }
 
+  // SSH host key fingerprints (optional) - pin the server's host key. A bare flag
+  // or an empty SSH_HOST_KEY_FINGERPRINT (e.g. a secret that failed to inject) is
+  // an error rather than silently leaving the tunnel unverified.
+  const cliHostKeyFingerprint = requireFlagValue("ssh-host-key-fingerprint", args, "SHA256:...");
+  if (cliHostKeyFingerprint) {
+    config.hostKeyFingerprints = parseHostKeyFingerprints(cliHostKeyFingerprint);
+    sources.push("ssh-host-key-fingerprint from command line");
+  } else if (process.env.SSH_HOST_KEY_FINGERPRINT !== undefined) {
+    config.hostKeyFingerprints = parseHostKeyFingerprints(process.env.SSH_HOST_KEY_FINGERPRINT);
+    sources.push("SSH_HOST_KEY_FINGERPRINT from environment");
+  }
+
   // Validate required fields
   if (!config.host || !config.username) {
     throw new Error("SSH tunnel configuration requires at least --ssh-host and --ssh-user");
@@ -813,6 +882,7 @@ export async function resolveSourceConfigs(): Promise<{ sources: SourceConfig[];
       source.ssh_proxy_jump = sshResult.config.proxyJump;
       source.ssh_keepalive_interval = sshResult.config.keepaliveInterval;
       source.ssh_keepalive_count_max = sshResult.config.keepaliveCountMax;
+      source.ssh_host_key_fingerprint = sshResult.config.hostKeyFingerprints?.join(",");
     }
 
     // Add init script for demo mode

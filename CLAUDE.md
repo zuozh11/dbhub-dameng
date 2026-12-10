@@ -32,7 +32,7 @@ src/
 │   ├── mysql/           # MySQL connector
 │   ├── mariadb/         # MariaDB connector
 │   ├── sqlserver/       # SQL Server connector
-│   ├── oracle/          # Oracle connector (node-oracledb Thin mode, no Instant Client)
+│   ├── oracle/          # Oracle connector (node-oracledb Thin mode by default, no Instant Client)
 │   ├── clickhouse/      # ClickHouse connector (@clickhouse/client over the HTTP interface)
 │   └── sqlite/          # SQLite connector
 ├── tools/               # MCP tool handlers
@@ -143,6 +143,7 @@ DBHub supports three configuration methods:
 - `--host`: HTTP bind host (default: `0.0.0.0`; env `DBHUB_HOST`)
 - `--allowed-hosts`: Comma-separated extra hostnames accepted in the HTTP `Host`/`Origin` headers, for DNS-rebinding protection (env `DBHUB_ALLOWED_HOSTS`). Loopback is always allowed; on a wildcard bind (`0.0.0.0`/`::`) this machine's hostname and IPs are auto-allowed so local/by-IP access needs no config. Set the flag for other names (e.g. a reverse-proxy/public DNS name); use `*` to disable the check when fronted by your own auth/proxy. See `buildAllowedHosts`/`getSelfHosts` in `src/utils/cross-origin.ts`.
 - `--auth-token`: Comma-separated bearer token(s) required on every HTTP request via `Authorization: Bearer <token>` (env `DBHUB_AUTH_TOKEN`). Unset by default (no auth); configuring a token is itself the opt-in — there is no separate enforcement flag. A comma-separated list supports zero-downtime rotation (add the new token, redeploy, drop the old one) and per-client tokens. `/healthz` is exempt. Not OAuth — a flat shared-secret allow-list, not full identity-based authorization; see `validateAuthToken` in `src/utils/auth-token.ts`.
+- `--oracle-thick`: Run node-oracledb in Thick mode (env `DBHUB_ORACLE_THICK`; needs Oracle Instant Client), for servers that require Native Network Encryption. Process-wide, so a server setting rather than a source option; see `resolveOracleThick` in `src/config/env.ts`. TLS/wallet source options are rejected in Thick mode.
 - `--config`: Path to TOML configuration file
 - `--demo`: Use bundled SQLite employee database
 - `--readonly` / `--max-rows` (and the `READONLY` / `MAX_ROWS` environment variables): removed. Using one exits at startup with a pointer to the TOML `[[tools]]` `readonly` / `max_rows` settings — see `rejectRemovedEnvVars` / `failRemovedSetting` in `src/config/env.ts`
@@ -211,8 +212,8 @@ Key points:
 
 DBHub supports SSH tunnels for secure database connections through bastion hosts:
 
-- Configuration via command-line options: `--ssh-host`, `--ssh-port`, `--ssh-user`, `--ssh-password`, `--ssh-key`, `--ssh-passphrase`, `--ssh-agent`
-- Configuration via environment variables: `SSH_HOST`, `SSH_PORT`, `SSH_USER`, `SSH_PASSWORD`, `SSH_KEY`, `SSH_PASSPHRASE`, `SSH_AUTH_SOCK`
+- Configuration via command-line options: `--ssh-host`, `--ssh-port`, `--ssh-user`, `--ssh-password`, `--ssh-key`, `--ssh-passphrase`, `--ssh-agent`, `--ssh-host-key-fingerprint`
+- Configuration via environment variables: `SSH_HOST`, `SSH_PORT`, `SSH_USER`, `SSH_PASSWORD`, `SSH_KEY`, `SSH_PASSPHRASE`, `SSH_AUTH_SOCK`, `SSH_HOST_KEY_FINGERPRINT`
 - SSH config file support: Automatically reads from `~/.ssh/config` when using host aliases
 - Implementation in `src/utils/ssh-tunnel.ts` using the `ssh2` library
 - SSH config parsing in `src/utils/ssh-config-parser.ts` using the `ssh-config` library
@@ -220,6 +221,7 @@ DBHub supports SSH tunnels for secure database connections through bastion hosts
 - Support for password, key-based, and SSH agent authentication (agent via `--ssh-agent`, TOML `ssh_agent`, or `SSH_AUTH_SOCK`, offered to every hop after any explicit password/key; makes `ssh_password`/`ssh_key` optional)
 - A key picked up from `~/.ssh/config` that ssh2 cannot parse (e.g. encrypted, no passphrase) is skipped when a password or agent is available (`privateKeyDiscovered` in `SSHTunnelConfig`); an explicitly configured key never is
 - Default SSH key detection (tries `~/.ssh/id_rsa`, `~/.ssh/id_ed25519`, etc.)
+- Optional host key pinning (`--ssh-host-key-fingerprint`, TOML `ssh_host_key_fingerprint`, `SSH_HOST_KEY_FINGERPRINT`): SHA256 fingerprints parsed by `src/utils/ssh-host-key.ts`, checked by the ssh2 `hostVerifier` for the target host only (not jump hosts); without a pin any key is accepted and its fingerprint logged. `src/utils/__tests__/ssh-tunnel-host-key.test.ts` runs the check against a real in-process ssh2 server
 - Tunnel lifecycle managed by `ConnectorManager`
 
 ## Code Style

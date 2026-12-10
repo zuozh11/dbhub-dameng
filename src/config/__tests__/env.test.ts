@@ -7,6 +7,7 @@ import {
   resolveDSN,
   resolveHost,
   resolveId,
+  resolveOracleThick,
   resolveSourceConfigs,
 } from '../env.js';
 import { loadTomlConfig } from '../toml-loader.js';
@@ -269,6 +270,56 @@ describe('Environment Configuration Tests', () => {
 
       expect(result!.sources[0].ssh_proxy_jump).toBe('jump1.example.com,admin@jump2.example.com:2222');
     });
+
+    it('should carry --ssh-host-key-fingerprint onto the source in canonical form', async () => {
+      process.argv = [
+        'node',
+        'script.js',
+        ...sshArgs,
+        '--ssh-host-key-fingerprint=SHA256:DT88oTIJ4H9FTFTEGBrizZlwHO/JGJ6tDC9MV8hftIo=',
+      ];
+
+      const result = await resolveSourceConfigs();
+
+      expect(result!.sources[0].ssh_host_key_fingerprint).toBe('SHA256:DT88oTIJ4H9FTFTEGBrizZlwHO/JGJ6tDC9MV8hftIo');
+    });
+
+    it('should carry SSH_HOST_KEY_FINGERPRINT onto the source', async () => {
+      process.argv = ['node', 'script.js', ...sshArgs];
+      process.env.SSH_HOST_KEY_FINGERPRINT =
+        'SHA256:DT88oTIJ4H9FTFTEGBrizZlwHO/JGJ6tDC9MV8hftIo,SHA256:uHtki2pkZT4d2BuULczrQG9tX+r2jFENlykATFpBKFY';
+
+      const result = await resolveSourceConfigs();
+
+      expect(result!.sources[0].ssh_host_key_fingerprint).toBe(
+        'SHA256:DT88oTIJ4H9FTFTEGBrizZlwHO/JGJ6tDC9MV8hftIo,SHA256:uHtki2pkZT4d2BuULczrQG9tX+r2jFENlykATFpBKFY'
+      );
+    });
+
+    it('should reject a malformed --ssh-host-key-fingerprint', async () => {
+      process.argv = ['node', 'script.js', ...sshArgs, '--ssh-host-key-fingerprint=MD5:16:27:ac:a5'];
+
+      await expect(resolveSourceConfigs()).rejects.toThrow('Invalid SSH host key fingerprint');
+    });
+
+    // An exported but empty variable (e.g. a deployment secret that failed to
+    // inject) must fail instead of silently leaving the tunnel unverified.
+    it.each(['', '   ', ','])('should reject SSH_HOST_KEY_FINGERPRINT=%j', async (value) => {
+      process.argv = ['node', 'script.js', ...sshArgs];
+      process.env.SSH_HOST_KEY_FINGERPRINT = value;
+
+      await expect(resolveSourceConfigs()).rejects.toThrow('Expected at least one SSH host key fingerprint');
+    });
+
+    it('should ignore an empty SSH_HOST_KEY_FINGERPRINT when no SSH tunnel is configured', async () => {
+      process.argv = ['node', 'script.js', '--dsn=postgres://user:pass@db.internal:5432/app'];
+      process.env.SSH_HOST_KEY_FINGERPRINT = '';
+
+      const result = await resolveSourceConfigs();
+
+      expect(result!.sources[0].ssh_host).toBeUndefined();
+      expect(result!.sources[0].ssh_host_key_fingerprint).toBeUndefined();
+    });
   });
 
   describe('removed READONLY / MAX_ROWS settings', () => {
@@ -420,6 +471,57 @@ describe('Environment Configuration Tests', () => {
         expect(() => resolveHost()).toThrow('process.exit: 1');
         expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining('--host requires a value'));
       });
+    });
+  });
+
+  describe('resolveOracleThick', () => {
+    const THIN = { thick: false, source: 'default' };
+    const fromEnv = (thick: boolean) => ({ thick, source: 'environment variable' });
+    const fromCli = (thick: boolean) => ({ thick, source: 'command line argument' });
+
+    beforeEach(() => {
+      delete process.env.DBHUB_ORACLE_THICK;
+    });
+
+    it.each([
+      ['defaults to Thin mode when nothing is set', {}, [], THIN],
+      ['reads DBHUB_ORACLE_THICK=true', { DBHUB_ORACLE_THICK: 'true' }, [], fromEnv(true)],
+      ['reads DBHUB_ORACLE_THICK=false', { DBHUB_ORACLE_THICK: 'false' }, [], fromEnv(false)],
+      // `=== "true"` used to leave these in Thin mode with no hint as to why.
+      ['ignores letter case and surrounding whitespace', { DBHUB_ORACLE_THICK: ' TRUE ' }, [], fromEnv(true)],
+      ['accepts DBHUB_ORACLE_THICK=1', { DBHUB_ORACLE_THICK: '1' }, [], fromEnv(true)],
+      ['accepts DBHUB_ORACLE_THICK=0', { DBHUB_ORACLE_THICK: '0' }, [], fromEnv(false)],
+      ['treats a blank DBHUB_ORACLE_THICK as unset', { DBHUB_ORACLE_THICK: '  ' }, [], THIN],
+      ['reads a bare --oracle-thick', {}, ['--oracle-thick'], fromCli(true)],
+      ['reads a bare --oracle-thick followed by another flag', {}, ['--oracle-thick', '--demo'], fromCli(true)],
+      ['reads --oracle-thick=true', {}, ['--oracle-thick=true'], fromCli(true)],
+      ['lets --oracle-thick=false override the environment variable',
+        { DBHUB_ORACLE_THICK: 'true' }, ['--oracle-thick=false'], fromCli(false)],
+    ])('%s', (_label, env, argv, expected) => {
+      Object.assign(process.env, env);
+      process.argv = ['node', 'script.js', ...argv];
+
+      expect(resolveOracleThick()).toEqual(expected);
+    });
+
+    // Falling back to Thin mode here would surface only as the NJS-533 the
+    // setting exists to fix.
+    it.each([
+      ['DBHUB_ORACLE_THICK', { DBHUB_ORACLE_THICK: 'yes' }, []],
+      ['--oracle-thick', {}, ['--oracle-thick=thick']],
+      // A stray positional is bound as the flag's value, not silently dropped.
+      ['--oracle-thick', {}, ['--oracle-thick', 'oracle://app@db/FREEPDB1']],
+      // An empty assignment is not the bare flag, wherever it sits; the parser
+      // alone cannot tell them apart.
+      ['--oracle-thick', {}, ['--oracle-thick=']],
+      ['--oracle-thick', { DBHUB_ORACLE_THICK: 'false' }, ['--oracle-thick=', '--dsn=oracle://app@db/PROD']],
+      ['--oracle-thick', {}, ['--oracle-thick=', 'true']],
+      ['--oracle-thick', {}, ['--oracle-thick=  ']],
+    ])('throws on an unrecognized %s value', (label, env, argv) => {
+      Object.assign(process.env, env);
+      process.argv = ['node', 'script.js', ...argv];
+
+      expect(() => resolveOracleThick()).toThrow(`Invalid value for ${label}`);
     });
   });
 
