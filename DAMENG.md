@@ -12,6 +12,7 @@ GitHub 首页与 npm 包使用同一份 README。
 ## 实现范围
 
 - 复用上游两个默认工具及搜索流程；不增加连接重试、超时重建或搜索加速。
+- 达梦只搜索一个 schema 的表名时，读取表目录失败会返回错误。跨 schema 搜索仍保留可读取的结果。
 - `dmdb` 提供原生连接池、参数绑定与行数限制。
 - `connection_timeout`、`query_timeout` 分别传给驱动的 `connectTimeout`、`sessionTimeout`。
 - 自定义工具使用 `?` 占位符，参数仅支持单语句。

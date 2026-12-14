@@ -29,8 +29,8 @@ https://github.com/zuozh11/dbhub-dameng/blob/main/README.md
    不要把密码写进 README、提交记录或最终回复。
 5. 检查当前客户端已有的 MCP 配置，只新增或更新 DBHub 条目，保留其他配置。
    --config 使用配置文件的绝对路径。能识别客户端就直接配置，无法识别时再问我。
-6. 重连 MCP，确认两个工具可用，执行 SELECT 1 AS OK FROM DUAL，
-   再用 search_objects 查询当前 schema 下的一个表名；不要读取业务数据或执行写操作。
+6. 重连 MCP，确认只有上述两个工具，按本文「重连并验证」核对当前 schema、可见表数和查表结果。
+   只查系统目录，不读取业务数据。任一工具报错或结果不符，报告原因，不要判定配置成功。
    如果无法控制客户端重连，请明确告诉我需要在哪一步重连，不要把文件写好当成连接成功。
 7. 完成后说明配置文件位置、验证结果，以及是否还需要我重启客户端。
 
@@ -139,15 +139,23 @@ TOML/JSON 中的 Windows 路径可以使用正斜杠，例如 `C:/projects/app/.
 ### 4. 重连并验证
 
 在客户端重新连接 MCP，必要时重启客户端。第一次启动需要下载 npm 包。
-让 AI 执行：
+让 AI 用同一数据源的 `execute_sql` 执行以下只读查询，核对当前 schema 和可见表数。
 
-```text
-请用 execute_sql 执行 SELECT 1 AS OK FROM DUAL，
-再用 search_objects 查看当前 schema 的一个表名（object_type=table、detail_level=names、limit=1）。
+```sql
+SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS APP_SCHEMA,
+       (SELECT COUNT(*) FROM ALL_TABLES
+         WHERE OWNER = SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA')) AS TABLE_COUNT
+FROM DUAL
 ```
 
-看到 SQL 返回 `OK = 1`，且对象查询没有连接错误，即完成基本连通性验证。
-schema 中没有可见表时可以返回空列表。检索字段或索引时，应同时提供 `schema` 和 `table`。
+再调用 `search_objects`，使用 `object_type=table`、`detail_level=names`、`limit=1`，不传 schema 或表名过滤条件。
+
+- `APP_SCHEMA` 应与预期 schema 一致。若不同，先检查连接串路径和大小写。
+- `TABLE_COUNT > 0` 时，应返回该 schema 下的一个表名。
+- `TABLE_COUNT = 0` 且搜索成功返回空列表，说明连接正常，当前账号没有可见表。
+- 任一步报错或两边结果不符，验证未通过。保留脱敏后的错误信息，检查数据源和目录读取权限。
+
+后续检索字段或索引时，应同时提供 `schema` 和 `table`。
 
 终端排查启动问题时，也可以直接运行：
 

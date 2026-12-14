@@ -275,7 +275,8 @@ async function searchTables(
         }
       }
     } catch (error) {
-      // Skip schemas we can't access
+      // A failed lookup of the only DM8 schema must not look like an empty catalog.
+      if (connector.id === "dameng" && schemasToSearch.length === 1) throw error;
       continue;
     }
   }
