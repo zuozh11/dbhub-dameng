@@ -36,19 +36,24 @@ pnpm install --frozen-lockfile
 pnpm test:unit
 pnpm build
 pnpm test:build
+node scripts/prepare-dameng-package.mjs
+node scripts/check-dameng-package.mjs
 ```
 
-验证复用上游已有测试与构建检查，fork 不维护自有测试文件。GitHub 检查无需真实库凭据。
+保留上游测试和构建检查。发布前用 MCP 客户端启动暂存包，加载包内示例配置和达梦驱动，
+在连接池入口模拟 DM8，核对工具列表、查表、空目录、目录异常、行数限制和只读策略。
+此检查不连接真实数据库，也不能验证实际网络、账号权限和 DM8 方言兼容性。
 
 ## 自动同步和发布
 
 `.github/workflows/dameng-sync-publish.yml` 每天北京时间 10:23 执行，
 也会在 `main` 更新时执行，支持手动运行。
 
-1. 将最新 `bytebase/dbhub:main` 合并到临时工作区。
-2. 安装锁定依赖，运行单测、完整构建与打包导入检查。
+1. 将最新 `bytebase/dbhub:main` 合并到临时工作区。仅定时任务在没有新合并且 npm `latest` 的
+   `gitHead` 与当前提交一致时提前结束。无法确认已发布时继续完整验证，推送和手动运行始终验证。
+2. 安装锁定依赖，运行单测、完整构建、导入检查和发布包 MCP 验证。
 3. 全部通过后才将合并提交推送到本仓库 `main`，不强推。
-4. 准备发布目录，使用 npm OIDC 发布 `@zz1996/dbhub-dameng`。
+4. 使用 npm OIDC 发布已验证的 `@zz1996/dbhub-dameng` 包。
 
 冲突、测试或构建失败时停止，不更新远端 `main`，通过 GitHub Actions 失败状态定位问题。
 发布失败时保留已验证的合并结果，可重新运行；已发布版本会跳过。

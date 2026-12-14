@@ -32,6 +32,7 @@ jobs:
           ref: main
           fetch-depth: 0
       - name: Merge current upstream
+        id: merge
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
@@ -53,28 +54,41 @@ jobs:
             # can merge an upstream README change without conflicts.
             git restore --source=HEAD --staged --worktree -- README.md
             git commit --no-edit
+          elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            # A failed publish can leave main ahead of npm. Only skip on a positive match.
+            if published=$(npm view @zz1996/dbhub-dameng@latest gitHead --prefer-online --fetch-retries=0 --fetch-timeout=15000) &&
+               [ "$published" = "$(git rev-parse HEAD)" ]; then
+              echo "Upstream is current and npm latest already points to $published"
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+            fi
           fi
       - uses: pnpm/action-setup@v4
+        if: steps.merge.outputs.skip != 'true'
         with:
           version: 10.17.1
       - uses: actions/setup-node@v4
+        if: steps.merge.outputs.skip != 'true'
         with:
           node-version: '24'
           cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - run: pnpm test:unit
-      - run: pnpm run build
-      - run: pnpm run test:build
-      - name: Verify Dameng bundle can load
+      - name: Test, build and verify the Dameng package over MCP
+        if: steps.merge.outputs.skip != 'true'
         run: |
-          node --input-type=module -e "import fs from 'node:fs'; const file = fs.readdirSync('dist').find(f => /^dameng-.*\.js$/.test(f)); if (!file) throw Error('Missing Dameng bundle'); await import('./dist/' + file);"
+          pnpm install --frozen-lockfile
+          pnpm test:unit
+          pnpm run build
+          pnpm run test:build
+          node scripts/prepare-dameng-package.mjs
+          node scripts/check-dameng-package.mjs
       - name: Advance main after checks pass
+        if: steps.merge.outputs.skip != 'true'
         run: |
           git diff --exit-code
           git push origin HEAD:main
       # GITHUB_TOKEN pushes do not trigger workflows. Dispatch explicitly when
       # HEAD changed so npm provenance refers to the commit actually built.
       - name: Start release on the merged commit
+        if: steps.merge.outputs.skip != 'true'
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -85,9 +99,8 @@ jobs:
           elif [ "$REQUEST_PUBLISH" = true ]; then
             gh workflow run dameng-sync-publish.yml --repo "$GITHUB_REPOSITORY" --ref main -f publish=true
           fi
-      - name: Prepare fork package
-        run: node scripts/prepare-dameng-package.mjs
       - uses: actions/upload-artifact@v4
+        if: steps.merge.outputs.skip != 'true'
         with:
           name: dameng-package
           path: .dameng-package/
