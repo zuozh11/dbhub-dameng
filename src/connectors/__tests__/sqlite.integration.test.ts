@@ -257,6 +257,32 @@ describe("SQLite Connector Integration Tests", () => {
       }
     });
 
+    it("should list tables and views starting with sqlite without treating underscore as a LIKE wildcard", async () => {
+      await sqliteTest.connector.executeSQL(
+        `
+        CREATE TABLE sqlitefoo (id INTEGER PRIMARY KEY);
+        CREATE TABLE sqlite1_metrics (id INTEGER PRIMARY KEY);
+        CREATE VIEW sqlitebar AS SELECT id FROM sqlitefoo;
+        `,
+        {}
+      );
+
+      try {
+        const tables = await sqliteTest.connector.getTables();
+        expect(tables).toContain("sqlitefoo");
+        expect(tables).toContain("sqlite1_metrics");
+        expect(tables).not.toContain("sqlite_sequence");
+
+        const views = await sqliteTest.connector.getViews();
+        expect(views).toContain("sqlitebar");
+      } finally {
+        await sqliteTest.connector.executeSQL(
+          "DROP VIEW sqlitebar; DROP TABLE sqlite1_metrics; DROP TABLE sqlitefoo",
+          {}
+        );
+      }
+    });
+
     it("should handle SQLite data types correctly", async () => {
       await sqliteTest.connector.executeSQL(
         `
@@ -771,6 +797,27 @@ describe("SQLite Connector Integration Tests", () => {
         {}
       );
       expect(Number(check.resultSets[0].rows[0].c)).toBe(0);
+    });
+
+    it("should preserve a caller-set PRAGMA query_only = ON across readonly queries", async () => {
+      await sqliteTest.connector.executeSQL("PRAGMA query_only = ON", {});
+      try {
+        await sqliteTest.connector.executeSQL("SELECT COUNT(*) AS c FROM users", {
+          readonly: true,
+        });
+
+        const pragma = await sqliteTest.connector.executeSQL("PRAGMA query_only", {});
+        expect(Number(pragma.resultSets[0].rows[0].query_only)).toBe(1);
+
+        await expect(
+          sqliteTest.connector.executeSQL(
+            "INSERT INTO users (name, email) VALUES ('blocked', 'blocked@test.com')",
+            {}
+          )
+        ).rejects.toThrow(/readonly|query_only/i);
+      } finally {
+        await sqliteTest.connector.executeSQL("PRAGMA query_only = OFF", {});
+      }
     });
   });
 });
