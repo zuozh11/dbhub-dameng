@@ -283,6 +283,56 @@ describe("SQLite Connector Integration Tests", () => {
       }
     });
 
+    it("should report affected rowCount for CTE-prefixed DML while returning rows for CTE SELECT and RETURNING", async () => {
+      await sqliteTest.connector.executeSQL("CREATE TABLE cte_dml (a INTEGER)", {});
+
+      try {
+        const ins = await sqliteTest.connector.executeSQL(
+          "WITH c AS (SELECT 2 AS a) INSERT INTO cte_dml(a) SELECT a FROM c",
+          {}
+        );
+        expect(ins.resultSets[0].rows).toEqual([]);
+        expect(ins.resultSets[0].rowCount).toBe(1);
+
+        const recIns = await sqliteTest.connector.executeSQL(
+          "WITH RECURSIVE c(x) AS (SELECT 10 UNION ALL SELECT x + 1 FROM c WHERE x < 12) INSERT INTO cte_dml(a) SELECT x FROM c",
+          {}
+        );
+        expect(recIns.resultSets[0].rows).toEqual([]);
+        expect(recIns.resultSets[0].rowCount).toBe(3);
+
+        const upd = await sqliteTest.connector.executeSQL(
+          "WITH target AS MATERIALIZED (SELECT 10 AS v) UPDATE cte_dml SET a = 99 WHERE a IN (SELECT v FROM target)",
+          {}
+        );
+        expect(upd.resultSets[0].rows).toEqual([]);
+        expect(upd.resultSets[0].rowCount).toBe(1);
+
+        const del = await sqliteTest.connector.executeSQL(
+          "WITH target AS (SELECT 99 AS v) DELETE FROM cte_dml WHERE a IN (SELECT v FROM target)",
+          {}
+        );
+        expect(del.resultSets[0].rows).toEqual([]);
+        expect(del.resultSets[0].rowCount).toBe(1);
+
+        const ret = await sqliteTest.connector.executeSQL(
+          "WITH c AS (SELECT 77 AS a) INSERT INTO cte_dml(a) SELECT a FROM c RETURNING a",
+          {}
+        );
+        expect(ret.resultSets[0].rows).toEqual([{ a: 77n }]);
+        expect(ret.resultSets[0].rowCount).toBe(1);
+
+        const sel = await sqliteTest.connector.executeSQL(
+          "WITH c AS (SELECT a FROM cte_dml ORDER BY a) SELECT a FROM c",
+          {}
+        );
+        expect(sel.resultSets[0].rows).toEqual([{ a: 2n }, { a: 11n }, { a: 12n }, { a: 77n }]);
+        expect(sel.resultSets[0].rowCount).toBe(4);
+      } finally {
+        await sqliteTest.connector.executeSQL("DROP TABLE cte_dml", {});
+      }
+    });
+
     it("should handle SQLite data types correctly", async () => {
       await sqliteTest.connector.executeSQL(
         `
@@ -459,7 +509,28 @@ describe("SQLite Connector Integration Tests", () => {
       await sqliteTest.connector.executeSQL("DROP TABLE order_check", {});
     });
 
-    it("should return rows and apply maxRows to a query introduced by a comment", async () => {
+    it('should create a trigger whose body holds several statements', async () => {
+      // The trigger text is what `sqlite-utils enable-fts --create-triggers` writes:
+      // its BEGIN ... END body has its own semicolons and must reach SQLite whole.
+      const result = await sqliteTest.connector.executeSQL(`
+        CREATE TABLE trigger_docs (id INTEGER PRIMARY KEY, body TEXT);
+        CREATE TABLE trigger_log (note TEXT);
+        CREATE TRIGGER trigger_docs_ai AFTER INSERT ON trigger_docs BEGIN
+          INSERT INTO trigger_log (note) VALUES ('inserted; END;');
+          INSERT INTO trigger_log (note) SELECT CASE WHEN new.body IS NULL THEN 'empty' ELSE new.body END;
+        END;
+        INSERT INTO trigger_docs (body) VALUES ('hello');
+        SELECT note FROM trigger_log ORDER BY rowid;
+      `, {});
+
+      expect(result.resultSets).toHaveLength(5);
+      expect(result.resultSets[2].sql).toMatch(/^CREATE TRIGGER trigger_docs_ai[\s\S]*END$/);
+      expect(result.resultSets[4].rows.map((row) => row.note)).toEqual(['inserted; END;', 'hello']);
+
+      await sqliteTest.connector.executeSQL('DROP TABLE trigger_docs; DROP TABLE trigger_log', {});
+    });
+
+    it('should return rows and apply maxRows to a query introduced by a comment', async () => {
       // SQLite picks all() vs run() by leading keyword; a leading comment
       // used to send a SELECT down the run() path and discard its rows.
       const result = await sqliteTest.connector.executeSQL(
@@ -548,6 +619,54 @@ describe("SQLite Connector Integration Tests", () => {
         await sqliteTest.connector.executeSQL("DROP TABLE ddl_test_after", {});
       });
     });
+    it('should apply maxRows to LIMIT -1 OFFSET n, the only way SQLite skips rows without a cap', async () => {
+      const all = await sqliteTest.connector.executeSQL('SELECT name FROM users ORDER BY name', {});
+      const skipped = all.resultSets[0].rows.length - 1;
+
+      const result = await sqliteTest.connector.executeSQL(
+        'SELECT name FROM users ORDER BY name LIMIT -1 OFFSET 1',
+        { maxRows: 2 }
+      );
+
+      expect(result.resultSets[0].rows).toHaveLength(Math.min(2, skipped));
+      // truncated is only set when rows were cut off
+      expect(result.resultSets[0].truncated).toBe(skipped > 2 ? true : undefined);
+    });
+
+    it('should apply maxRows to a LIMIT count that is an expression', async () => {
+      const result = await sqliteTest.connector.executeSQL(
+        'SELECT name FROM users ORDER BY name LIMIT -1, 1 + 100',
+        { maxRows: 2 }
+      );
+
+      expect(result.resultSets[0].rows).toHaveLength(2);
+      expect(result.resultSets[0].truncated).toBe(true);
+    });
+
+    it('should not read a LIMIT expression that starts with a negative number as no limit', async () => {
+      const result = await sqliteTest.connector.executeSQL(
+        'SELECT name FROM users ORDER BY name LIMIT -1 = -1',
+        { maxRows: 2 }
+      );
+
+      expect(result.resultSets[0].rows).toHaveLength(1);
+    });
+
+    it('should keep LIMIT -0 at zero rows with maxRows', async () => {
+      for (const sql of ['SELECT name FROM users LIMIT -0', 'SELECT name FROM users LIMIT - 0 OFFSET 1']) {
+        const result = await sqliteTest.connector.executeSQL(sql, { maxRows: 2 });
+        expect(result.resultSets[0].rows).toHaveLength(0);
+      }
+    });
+
+    it('should keep repeated column names under LIMIT -1 with maxRows', async () => {
+      const sql = 'SELECT 1 AS n, 2 AS n LIMIT -1';
+      const plain = await sqliteTest.connector.executeSQL(sql, {});
+      const capped = await sqliteTest.connector.executeSQL(sql, { maxRows: 5 });
+
+      expect(Object.keys(capped.resultSets[0].rows[0])).toEqual(Object.keys(plain.resultSets[0].rows[0]));
+    });
+
   });
 
   describe("DSN Path Parsing", () => {
