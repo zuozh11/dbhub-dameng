@@ -40,8 +40,9 @@ jobs:
           upstream_sha=$(git rev-parse FETCH_HEAD)
           echo "Merging Bytebase DBHub ${upstream_sha} into $(git rev-parse HEAD)"
           if ! git -c rerere.enabled=false merge --no-ff --no-commit "$upstream_sha"; then
-            conflicts=$(git diff --name-only --diff-filter=U)
-            if ! git rev-parse --verify -q MERGE_HEAD >/dev/null || [ "$conflicts" != README.md ]; then
+            # Only fork-managed paths may be resolved automatically.
+            conflicts=$(git diff --name-only --diff-filter=U -- . ':(exclude,top)README.md' ':(exclude,top).github/workflows')
+            if ! git rev-parse --verify -q MERGE_HEAD >/dev/null || [ -n "$conflicts" ]; then
               echo "::error::Merge of Bytebase DBHub ${upstream_sha} requires manual review."
               if [ -n "$conflicts" ]; then
                 printf 'Conflicting files:\n%s\n' "$conflicts"
@@ -50,9 +51,11 @@ jobs:
             fi
           fi
           if git rev-parse --verify -q MERGE_HEAD >/dev/null; then
-            # README is the fork's npm documentation. Keep it even when Git
-            # can merge an upstream README change without conflicts.
-            git restore --source=HEAD --staged --worktree -- README.md
+            # Keep the fork's npm documentation and Actions definitions.
+            # Upstream workflow changes must be reviewed separately; the
+            # job token cannot push them, even when Git merges them cleanly.
+            git restore --source=HEAD --staged --worktree -- README.md .github/workflows
+            git diff --cached --exit-code HEAD -- .github/workflows
             git commit --no-edit
           elif [ "$GITHUB_EVENT_NAME" = schedule ]; then
             # A failed publish can leave main ahead of npm. Only skip on a positive match.
