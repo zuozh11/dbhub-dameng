@@ -243,11 +243,23 @@ const postgresIdentifierRegex = /[A-Za-z_\u0080-￿][\w$\u0080-￿]*/y;
  * dollar quote. Reading it as one would hide the SQL up to the next `$$` from
  * the statement splitter, while the server still runs it.
  */
-function scanPostgresIdentifier(sql: string, i: number): SQLToken | null {
+export function scanPostgresIdentifier(sql: string, i: number): SQLToken | null {
   postgresIdentifierRegex.lastIndex = i;
   return postgresIdentifierRegex.test(sql)
     ? { type: TokenType.Plain, end: postgresIdentifierRegex.lastIndex }
     : null;
+}
+
+/** A `--` comment ending at CR or LF: DuckDB's lexer ends it at either. */
+function scanSingleLineCommentCrLf(sql: string, i: number): SQLToken | null {
+  if (sql[i] !== "-" || sql[i + 1] !== "-") { return null; }
+  let j = i;
+  while (j < sql.length && sql[j] !== "\n" && sql[j] !== "\r") { j++; }
+  return { type: TokenType.Comment, end: j };
+}
+
+function scanTokenDuckdb(sql: string, i: number): SQLToken {
+  return scanSingleLineCommentCrLf(sql, i) ?? scanTokenPostgres(sql, i);
 }
 
 function scanTokenPostgres(sql: string, i: number): SQLToken {
@@ -387,6 +399,10 @@ const dialectScanners: Record<ConnectorType, TokenScanner> = {
   sqlserver: scanTokenSQLServer,
   oracle: scanTokenOracle,
   clickhouse: scanTokenClickHouse,
+  // DuckDB's parser is derived from PostgreSQL's: the same comments (nested
+  // block comments included), '' and E'' strings, "" identifiers and dollar
+  // quoting; a `--` comment also ends at CR.
+  duckdb: scanTokenDuckdb,
 };
 
 function getScanner(dialect?: ConnectorType): TokenScanner {
@@ -407,12 +423,21 @@ function getAllScanners(dialect?: ConnectorType): TokenScanner[] {
   return [getScanner(dialect), ...((dialect && alternateScanners[dialect]) || [])];
 }
 
+// DuckDB treats these Unicode spaces as separators. Normalize before scanning
+// so an identifier cannot swallow the start of a dollar quote or E-string.
+// Offsets still refer to the original SQL, including inside quoted names.
+function scanText(sql: string, dialect?: ConnectorType): string {
+  return dialect === "duckdb"
+    ? sql.replace(/[\u00a0\u2000-\u200b\u202f\u205f\u2060\u3000\ufeff]/g, " ")
+    : sql;
+}
+
 /**
  * Replace comments, string literals, and dialect-specific quoted blocks with a single space each.
  * When no dialect is specified, only ANSI SQL syntax is recognized.
  */
 export function stripCommentsAndStrings(sql: string, dialect?: ConnectorType): string {
-  return stripWith(sql, getScanner(dialect));
+  return stripWith(scanText(sql, dialect), getScanner(dialect));
 }
 
 /**
@@ -421,7 +446,8 @@ export function stripCommentsAndStrings(sql: string, dialect?: ConnectorType): s
  * read-only checks: a keyword counts if it is plain text in any reading.
  */
 export function stripCommentsAndStringsVariants(sql: string, dialect?: ConnectorType): string[] {
-  return [...new Set(getAllScanners(dialect).map((scanToken) => stripWith(sql, scanToken)))];
+  const text = scanText(sql, dialect);
+  return [...new Set(getAllScanners(dialect).map((scanToken) => stripWith(text, scanToken)))];
 }
 
 function stripWith(sql: string, scanToken: TokenScanner): string {
@@ -461,6 +487,7 @@ function stripWith(sql: string, scanToken: TokenScanner): string {
  * a match) should use this instead.
  */
 export function blankCommentsAndStrings(sql: string, dialect?: ConnectorType): string {
+  sql = scanText(sql, dialect);
   const scanToken = getScanner(dialect);
   let result = "";
   let i = 0;
@@ -476,6 +503,31 @@ export function blankCommentsAndStrings(sql: string, dialect?: ConnectorType): s
   }
 
   return result;
+}
+
+/**
+ * The string literals and quoted identifiers of `sql`, as [start, end) ranges
+ * in source order, under the dialect's quoting rules. Comments are skipped.
+ * `quote` is the character that opens the literal: `'` or `"` (a PostgreSQL
+ * E'' string reports `'`; a dollar-quoted block reports `$`).
+ */
+export function quotedRanges(
+  sql: string,
+  dialect?: ConnectorType
+): { start: number; end: number; quote: string }[] {
+  sql = scanText(sql, dialect);
+  const scanToken = getScanner(dialect);
+  const ranges: { start: number; end: number; quote: string }[] = [];
+  let i = 0;
+  while (i < sql.length) {
+    const token = scanToken(sql, i);
+    if (token.type === TokenType.QuotedBlock) {
+      const opener = /^[eE]'/.test(sql.substring(i, i + 2)) ? "'" : sql[i];
+      ranges.push({ start: i, end: token.end, quote: opener });
+    }
+    i = token.end;
+  }
+  return ranges;
 }
 
 /**
@@ -605,6 +657,7 @@ function hasCompoundBodies(dialect?: ConnectorType): dialect is "sqlite" | "post
 }
 
 function splitWith(sql: string, scanToken: TokenScanner, dialect?: ConnectorType): string[] {
+  const text = scanText(sql, dialect);
   const statements: string[] = [];
   const body = hasCompoundBodies(dialect) ? newCompoundBody() : undefined;
   let stmtStart = 0;
@@ -624,7 +677,7 @@ function splitWith(sql: string, scanToken: TokenScanner, dialect?: ConnectorType
       continue;
     }
 
-    const token = scanToken(sql, i);
+    const token = scanToken(text, i);
     if (body && dialect) { observeToken(body, sql, i, token, dialect); }
     i = token.end;
   }

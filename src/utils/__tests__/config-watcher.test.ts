@@ -2,6 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import { startConfigWatcher, applySourceDiff, sourceConfigEquals, selectTools } from "../config-watcher.js";
 import type { ConnectorManager } from "../../connectors/manager.js";
+import type { SourceConfig } from "../../types/config.js";
 
 // Mock dependencies
 vi.mock("fs");
@@ -35,6 +36,15 @@ const dbA = { id: "a", type: "sqlite" as const, dsn: "sqlite:///:memory:" };
 const dbB = { id: "b", type: "postgres" as const, dsn: "postgres://localhost/b" };
 
 describe("sourceConfigEquals", () => {
+  it("ignores the read-only marker on an in-memory DuckDB source, so a reload keeps its data", () => {
+    const memory: SourceConfig = { id: "m", type: "duckdb", dsn: "duckdb:///:memory:" };
+    expect(sourceConfigEquals(memory, { ...memory, tools_read_only: true })).toBe(true);
+    const file: SourceConfig = { id: "f", type: "duckdb", dsn: "duckdb:///tmp/x.duckdb" };
+    expect(sourceConfigEquals(file, { ...file, tools_read_only: true })).toBe(false);
+    // A lazy source that never connected has no data to keep.
+    expect(sourceConfigEquals(memory, { ...memory, tools_read_only: true }, false)).toBe(false);
+  });
+
   it("ignores key order and undefined fields", () => {
     expect(sourceConfigEquals(
       { id: "x", type: "postgres", dsn: "postgres://h/d", lazy: undefined },
@@ -87,6 +97,56 @@ describe("applySourceDiff", () => {
     expect(manager.reorderSources).toHaveBeenCalledWith(["a", "c", "big"]);
     expect(applied).toEqual([dbA, dbC, big]);
     expect(rolledBack.size).toBe(0);
+  });
+
+  it("waits for a lazy source's first connection before deciding it has no data", async () => {
+    const mem = { id: "m", type: "duckdb" as const, dsn: "duckdb:///:memory:" };
+    const marked = { ...mem, tools_read_only: true };
+    let pending = true;
+    const manager = createMockManager({
+      isLazyPending: vi.fn(() => pending),
+      settleConnection: vi.fn(async () => {
+        pending = false;
+      }),
+    });
+
+    const { sources: applied } = await applySourceDiff(manager, [mem], [marked]);
+
+    expect(manager.removeSource).not.toHaveBeenCalled();
+    expect(applied).toEqual([mem]);
+  });
+
+  it("keeps a lazy DuckDB database that connects while another source is being removed", async () => {
+    const mem: SourceConfig = { id: "m", type: "duckdb", database: ":memory:", lazy: true };
+    const marked = { ...mem, tools_read_only: true };
+    let pending = true;
+    const manager = createMockManager({
+      isLazyPending: vi.fn(() => pending),
+      settleConnection: vi.fn(),
+      removeSource: vi.fn(async () => { pending = false; }),
+    });
+
+    const { sources } = await applySourceDiff(manager, [mem, dbA], [marked]);
+
+    expect(manager.removeSource).toHaveBeenCalledExactlyOnceWith(dbA.id);
+    expect(manager.addSource).not.toHaveBeenCalled();
+    expect(sources).toEqual([mem]);
+  });
+
+  it("only waits for the in-memory marker change and applies it if still lazy", async () => {
+    const mem: SourceConfig = { id: "m", type: "duckdb", database: ":memory:", lazy: true };
+    const marked = { ...mem, tools_read_only: true };
+    const manager = createMockManager({
+      isLazyPending: vi.fn(() => true),
+      settleConnection: vi.fn(),
+    });
+
+    const { sources } = await applySourceDiff(manager, [dbB, mem], [dbB, marked]);
+
+    expect(manager.settleConnection).toHaveBeenCalledExactlyOnceWith(mem.id);
+    expect(manager.removeSource).toHaveBeenCalledExactlyOnceWith(mem.id);
+    expect(manager.addSource).toHaveBeenCalledExactlyOnceWith(marked);
+    expect(sources).toEqual([dbB, marked]);
   });
 
   it("reconnects only a source whose config changed", async () => {

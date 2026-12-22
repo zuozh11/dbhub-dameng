@@ -1,5 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { SQLRowLimiter } from "../sql-row-limiter.js";
+import type { ConnectorType } from "../../connectors/interface.js";
 
 /**
  * One statement through a plain entry point and its truncation-probe twin, both
@@ -75,6 +76,12 @@ describe("SQLRowLimiter", () => {
         "SELECT * FROM users LIMIT $1",
         "SELECT * FROM (SELECT * FROM users LIMIT $1\n) AS subq LIMIT 100",
         "SELECT * FROM (SELECT * FROM users LIMIT $1\n) AS subq LIMIT 101",
+      ],
+      [
+        "wraps OFFSET n ROWS FETCH NEXT m ROWS ONLY",
+        "SELECT * FROM users ORDER BY id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY;",
+        "SELECT * FROM (SELECT * FROM users ORDER BY id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY\n) AS subq LIMIT 100;",
+        "SELECT * FROM (SELECT * FROM users ORDER BY id OFFSET 10 ROWS FETCH NEXT 5 ROWS ONLY\n) AS subq LIMIT 101;",
       ],
       // A nested LIMIT caps only its own query; the statement can still return
       // far more rows than that (here via the join), so it needs a cap of its
@@ -754,6 +761,88 @@ describe("SQLRowLimiter", () => {
       const resultSet = { rows: [{ id: 1 }, { id: 2 }, { id: 3 }], rowCount: 3 };
       SQLRowLimiter.flagTruncation(resultSet, maxRows, probeApplied);
       expect(resultSet).toEqual({ rows: [{ id: 1 }, { id: 2 }, { id: 3 }], rowCount: 3 });
+    });
+  });
+
+  describe("top-level LIMIT and FETCH clauses", () => {
+    // Keep the inner query intact when the row count cannot be tightened in place.
+    it.each<[ConnectorType | undefined, string]>([
+      [undefined, "SELECT * FROM users ORDER BY id FETCH FIRST 5 ROWS ONLY"],
+      ["postgres", "SELECT * FROM users ORDER BY id FETCH FIRST 5 ROWS ONLY"],
+      ["mariadb", "SELECT * FROM users ORDER BY id FETCH FIRST 5 ROWS ONLY"],
+      [undefined, "SELECT * FROM users LIMIT ALL"],
+      [undefined, "SELECT * FROM users LIMIT (5)"],
+      [undefined, "SELECT * FROM users LIMIT (SELECT 5)"],
+      [undefined, "SELECT * FROM users LIMIT :n"],
+      [undefined, "SELECT * FROM (SELECT * FROM t LIMIT (5)) a ORDER BY id FETCH FIRST 3 ROWS ONLY"],
+      ["sqlite", "SELECT 1. LIMIT (5)"],
+      ["sqlite", "SELECT 1. LIMIT :n"],
+      ["sqlite", "SELECT (1)\uFEFF\uFEFFLIMIT :n"],
+      ["postgres", "SELECT 1.\nLIMIT ALL"],
+      ["postgres", "SELECT 1_000_000. FETCH FIRST 5 ROWS ONLY"],
+      ["postgres", "SELECT a.limit FROM a LIMIT ALL"],
+      ["mysql", "SELECT a.limit FROM a LIMIT (5)"],
+      ["sqlite", "SELECT :limit AS m FROM t LIMIT :n"],
+      ["sqlite", "SELECT 1 LIMIT -(1)"],
+      ["sqlite", "SELECT 1 LIMIT -:n"],
+      ["sqlite", "SELECT 1 LIMIT '1'"],
+      ["sqlite", "SELECT 1 LIMIT?"],
+      ["sqlite", "SELECT 1 LIMIT-1"],
+    ])("wraps on %s: %s", (dialect, sql) => {
+      expect(SQLRowLimiter.applyMaxRows(sql, 100, dialect)).toBe(`SELECT * FROM (${sql}\n) AS subq LIMIT 100`);
+      expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 100, dialect)).toEqual({
+        sql: `SELECT * FROM (${sql}\n) AS subq LIMIT 101`,
+        probeApplied: true,
+      });
+    });
+
+    // A nested clause, qualified column, parameter or alias leaves the outer query uncapped.
+    it.each<[ConnectorType | undefined, string]>([
+      [undefined, "WITH x AS (SELECT * FROM t FETCH FIRST 5 ROWS ONLY) SELECT * FROM x"],
+      ["mysql", "SELECT a.id, b.id, a.limit FROM a JOIN b ON a.id = b.a_id"],
+      ["postgres", "SELECT a.limit FROM a"],
+      ["postgres", "SELECT 1 AS limit"],
+      ["mariadb", "SELECT t . limit, t\n.\nlimit FROM t"],
+      ["sqlite", "SELECT :limit AS n, 2 AS n"],
+      ["mysql", "SELECT @limit AS n, 2 AS n"],
+      ["sqlite", "SELECT $limit AS n, 2 AS n"],
+      ["sqlite", "SELECT 1 AS limit$1, 2 AS n, 3 AS n"],
+      ["sqlite", "SELECT 1 AS limit字, 2 AS 字limit, 3 AS n"],
+      ["sqlite", "SELECT 1 AS x\uFEFFlimit, 2 AS limit\uFEFFx, 3 AS n"],
+      ["postgres", "SELECT 1 AS \uFEFFlimit, 2 AS n"],
+      ["postgres", "SELECT limit$1 FROM t"],
+      ["sqlite", "SELECT t1.limit FROM t1"],
+      ["postgres", "SELECT t1_000.limit FROM t1_000"],
+      ["mysql", "SELECT 1_000.limit FROM 1_000"],
+      ["mariadb", "SELECT 1_000.limit FROM 1_000"],
+      ["postgres", 'SELECT "t".limit FROM "t"'],
+      ["mysql", "SELECT `t`.limit FROM `t`"],
+      ["mysql", "SELECT fetch first FROM t"],
+    ])("appends on %s: %s", (dialect, sql) => {
+      expect(SQLRowLimiter.applyMaxRows(sql, 100, dialect)).toBe(`${sql}\nLIMIT 100`);
+      expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 100, dialect)).toEqual({
+        sql: `${sql}\nLIMIT 101`,
+        probeApplied: true,
+      });
+    });
+
+    it.each<[ConnectorType | undefined, string]>([
+      [undefined, "SELECT * FROM users LIMIT  \n "],
+      [undefined, "SELECT * FROM (SELECT * FROM t LIMIT ALL) a LIMIT "],
+      ["sqlite", "SELECT 1_000. LIMIT "],
+      ["sqlite", "SELECT 1 \uFEFFLIMIT "],
+      ["postgres", "SELECT 1_000. LIMIT "],
+      [undefined, "SELECT 1_000. LIMIT "],
+      ["mysql", "SELECT a.id, b.id, a.limit FROM a JOIN b ON a.id = b.a_id LIMIT "],
+      ["sqlite", "SELECT fetch first, first FROM t LIMIT "],
+      ["mysql", "SELECT fetch first, first FROM t LIMIT "],
+    ])("tightens the literal count on %s: %s", (dialect, prefix) => {
+      const sql = `${prefix}200`;
+      expect(SQLRowLimiter.applyMaxRows(sql, 100, dialect)).toBe(`${prefix}100`);
+      expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 100, dialect)).toEqual({
+        sql: `${prefix}101`,
+        probeApplied: true,
+      });
     });
   });
 });

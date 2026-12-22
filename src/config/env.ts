@@ -18,6 +18,7 @@ import {
 import { SafeURL } from "../utils/safe-url.js";
 import { expandHomeDir } from "../utils/home-dir.js";
 import { buildSqliteDSN, normalizeSqliteDsn, resolveSqliteFilePath } from "../utils/sqlite-dsn.js";
+import { buildDuckdbDSN, isDuckdbRemoteTarget, normalizeDuckdbDsn } from "../utils/duckdb-dsn.js";
 
 // Create __dirname equivalent for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -30,7 +31,7 @@ const __dirname = path.dirname(__filename);
 interface RemovedSetting {
   /** The `[[tools]]` line that replaces it */
   tomlLine: string;
-  /** Anchor on https://dbhub.ai/tools/execute-sql describing the replacement */
+  /** Anchor on https://dbhub.ai/docs/tools/execute-sql describing the replacement */
   docsAnchor: string;
 }
 
@@ -52,7 +53,7 @@ function failRemovedSetting(label: string, setting: RemovedSetting): never {
   console.error("  name = \"execute_sql\"");
   console.error("  source = \"default\"");
   console.error(`  ${setting.tomlLine}\n`);
-  console.error(`See https://dbhub.ai/tools/execute-sql#${setting.docsAnchor} for details.\n`);
+  console.error(`See https://dbhub.ai/docs/tools/execute-sql#${setting.docsAnchor} for details.\n`);
   process.exit(1);
 }
 
@@ -184,8 +185,8 @@ export function buildDSNFromEnvParams(): { dsn: string; source: string } | null 
   const dbName = process.env.DB_NAME;
   const dbPort = process.env.DB_PORT;
 
-  // For SQLite, only DB_TYPE and DB_NAME are required
-  if (dbType?.toLowerCase() === 'sqlite') {
+  // For SQLite and DuckDB, only DB_TYPE and DB_NAME are required
+  if (dbType?.toLowerCase() === 'sqlite' || dbType?.toLowerCase() === 'duckdb') {
     if (!dbName) {
       return null;
     }
@@ -209,6 +210,16 @@ export function buildDSNFromEnvParams(): { dsn: string; source: string } | null 
   if (connectorType === 'sqlite') {
     return {
       dsn: buildSqliteDSN(resolveSqliteFilePath(dbName as string)),
+      source: 'individual environment variables'
+    };
+  }
+
+  // DuckDB: DB_NAME is a local path (relative to the working directory unless
+  // absolute), ":memory:", or a remote target such as "quack:host:9494".
+  if (dbType.toLowerCase() === 'duckdb') {
+    const database = dbName as string;
+    return {
+      dsn: buildDuckdbDSN(isDuckdbRemoteTarget(database) ? database : resolveSqliteFilePath(database)),
       source: 'individual environment variables'
     };
   }
@@ -840,6 +851,17 @@ export async function resolveSourceConfigs(): Promise<{ sources: SourceConfig[];
         throw new Error(
           `Invalid SQLite DSN: ${error instanceof Error ? error.message : String(error)}. ` +
             `Expected format: sqlite:///path/to/database.db`
+        );
+      }
+    }
+
+    if (dbType === 'duckdb') {
+      try {
+        dsn = normalizeDuckdbDsn(dsn);
+      } catch (error) {
+        throw new Error(
+          `Invalid DuckDB DSN: ${error instanceof Error ? error.message : String(error)}. ` +
+            `Expected format: duckdb:///path/to/database.duckdb`
         );
       }
     }

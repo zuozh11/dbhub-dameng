@@ -3,6 +3,7 @@ import { loadTomlConfig, resolveTomlConfigPath } from "../config/toml-loader.js"
 import { ConnectorManager } from "../connectors/manager.js";
 import { initializeToolRegistry, ToolRegistry } from "../tools/registry.js";
 import type { SourceConfig, ToolConfig } from "../types/config.js";
+import { DUCKDB_DSN_PREFIX, buildDuckdbDSN, parseDuckdbDsn } from "./duckdb-dsn.js";
 
 const DEBOUNCE_MS = 500;
 
@@ -11,9 +12,35 @@ interface ConfigWatcherOptions {
   initialTools?: ToolConfig[];
 }
 
-/** Stable, key-order-independent comparison of two source configs. */
-export function sourceConfigEquals(a: SourceConfig, b: SourceConfig): boolean {
+/**
+ * Stable, key-order-independent comparison of two source configs.
+ *
+ * With `keepsData`, the tools_read_only marker is left out for an in-memory
+ * DuckDB source: reconnecting would discard its data, so its engine lockdown
+ * stays as it was when it connected until the server restarts. A source not
+ * yet connected (lazy) has no data to lose and takes the new marker.
+ */
+export function sourceConfigEquals(
+  a: SourceConfig,
+  b: SourceConfig,
+  keepsData = true
+): boolean {
+  if (keepsData && a.tools_read_only !== b.tools_read_only && isDuckdbMemorySource(a)) {
+    return stableStringify({ ...a, tools_read_only: b.tools_read_only }) === stableStringify(b);
+  }
   return stableStringify(a) === stableStringify(b);
+}
+
+function isDuckdbMemorySource(source: SourceConfig): boolean {
+  if (source.type !== "duckdb" && !source.dsn?.startsWith(DUCKDB_DSN_PREFIX)) {
+    return false;
+  }
+  try {
+    const dsn = source.dsn ?? buildDuckdbDSN(source.database ?? "");
+    return parseDuckdbDsn(dsn).kind === "memory";
+  } catch {
+    return false;
+  }
 }
 
 function stableStringify(value: unknown): string {
@@ -89,16 +116,28 @@ export async function applySourceDiff(
     if (!newSource) {
       console.error(`Config reload: removing source '${oldSource.id}'`);
       await connectorManager.removeSource(oldSource.id);
-    } else if (sourceConfigEquals(oldSource, newSource)) {
-      applied.set(oldSource.id, oldSource);
     }
   }
-
   for (const newSource of newSources) {
-    if (applied.has(newSource.id)) {
-      continue;
-    }
     const oldSource = oldById.get(newSource.id);
+    if (oldSource && sourceConfigEquals(oldSource, newSource)) {
+      if (oldSource.tools_read_only === newSource.tools_read_only) {
+        applied.set(newSource.id, oldSource);
+        continue;
+      }
+      // Only an in-memory DuckDB marker change compares equal above. Check
+      // immediately before removal: a lazy database may have acquired data
+      // while another source was being processed.
+      await connectorManager.settleConnection(newSource.id);
+      if (!connectorManager.isLazyPending(newSource.id)) {
+        console.error(
+          `Config reload: source '${newSource.id}' is an in-memory DuckDB database; its read-only lockdown ` +
+            `stays ${oldSource.tools_read_only ? "on" : "off"} until restart, so its data is kept.`
+        );
+        applied.set(newSource.id, oldSource);
+        continue;
+      }
+    }
     if (oldSource) {
       console.error(`Config reload: reconnecting changed source '${newSource.id}'`);
       await connectorManager.removeSource(newSource.id);

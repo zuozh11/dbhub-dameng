@@ -1,6 +1,11 @@
 import { classifyPostgresSQL, postgresExplainOptions } from "./postgres-sql.js";
 import { ConnectorType } from "../connectors/interface.js";
-import { stripCommentsAndStringsVariants } from "./sql-parser.js";
+import {
+  blankCommentsAndStrings,
+  quotedRanges,
+  scanPostgresIdentifier,
+  stripCommentsAndStringsVariants,
+} from "./sql-parser.js";
 
 /**
  * List of allowed keywords for SQL queries
@@ -24,6 +29,25 @@ export const allowedKeywords: Record<ConnectorType, string[]> = {
   // EXPLAIN never executes the statement on ClickHouse (there is no ANALYZE
   // form); EXISTS is its "does this table exist" statement.
   clickhouse: ["select", "with", "explain", "show", "describe", "desc", "exists"],
+  // DuckDB: FROM-first queries (`FROM t`), TABLE, VALUES, SHOW / DESCRIBE /
+  // SUMMARIZE, and PIVOT / UNPIVOT are all queries. EXPLAIN ANALYZE executes
+  // its statement, which is then checked like any other (see checkReadOnly).
+  duckdb: [
+    "select",
+    "with",
+    "from",
+    "values",
+    "table",
+    "explain",
+    "show",
+    "describe",
+    "desc",
+    "summarize",
+    "pivot",
+    "pivot_wider",
+    "unpivot",
+    "pivot_longer",
+  ],
 };
 
 /**
@@ -203,6 +227,61 @@ export const escapeHatchFunctionKeywords: Partial<Record<ConnectorType, readonly
     "iceberg",
     "hudi",
   ],
+  // DuckDB functions that read files or reach other systems from a plain
+  // SELECT: a READ ONLY transaction stops writes to the database, not reads
+  // of the server's filesystem or the network. A source whose every tool is
+  // read-only also has external access switched off in the engine (see
+  // DuckDBConnector); this covers sources shared with a writable tool. Reading
+  // a file by naming it as a table (`FROM 'data.csv'`) is caught separately,
+  // see hasDuckdbFileReference, which also matches these families by pattern
+  // (read_*, *_scan, st_read*, ...) and under a quoted name.
+  duckdb: [
+    "read_csv",
+    "read_csv_auto",
+    "sniff_csv",
+    "read_parquet",
+    "parquet_scan",
+    "parquet_metadata",
+    "parquet_schema",
+    "parquet_file_metadata",
+    "parquet_kv_metadata",
+    "read_json",
+    "read_json_auto",
+    "read_json_objects",
+    "read_json_objects_auto",
+    "read_ndjson",
+    "read_ndjson_auto",
+    "read_ndjson_objects",
+    "read_text",
+    "read_blob",
+    "read_xlsx",
+    "read_duckdb",
+    "read_avro",
+    "read_ipc",
+    "read_gsheet",
+    "glob",
+    "sqlite_scan",
+    "sqlite_attach",
+    "postgres_scan",
+    "postgres_scan_pushdown",
+    "postgres_query",
+    "postgres_execute",
+    "postgres_attach",
+    "mysql_query",
+    "mysql_execute",
+    "iceberg_scan",
+    "iceberg_metadata",
+    "iceberg_snapshots",
+    "delta_scan",
+    "st_read",
+    "st_read_meta",
+    "st_readosm",
+    "st_readshp",
+    "query",
+    "query_table",
+    "getenv",
+    "json_execute_serialized_sql",
+  ],
 };
 
 /**
@@ -258,6 +337,7 @@ const mutatingPatterns: Partial<Record<ConnectorType, RegExp>> = {
   sqlserver: mutatingPatternSqlServer,
   oracle: mutatingPattern,
   clickhouse: mutatingPattern,
+  duckdb: mutatingPattern,
 };
 
 /**
@@ -397,9 +477,269 @@ function statementExecutedByExplain(afterExplain: string): string | null {
  */
 export function isReadOnlySQL(sql: string, connectorType: ConnectorType | string): boolean {
   if (connectorType === "postgres") return classifyPostgresSQL(sql) === "read";
+  if (connectorType === "duckdb") return isReadOnlyDuckdbSQL(sql);
+  return checkReadOnlyKeywords(sql, connectorType);
+}
+
+export type DuckdbBlockedNames = ReadonlyMap<string, "reserved" | "identifier">;
+
+export function isReadOnlyDuckdbSQL(sql: string, blockedNames?: DuckdbBlockedNames): boolean {
+  return !hasDuckdbFileReference(sql, blockedNames) && checkReadOnlyKeywords(sql, "duckdb");
+}
+
+function checkReadOnlyKeywords(sql: string, connectorType: ConnectorType | string): boolean {
   return stripCommentsAndStringsVariants(sql, connectorType as ConnectorType).every((cleaned) =>
     checkReadOnly(cleaned.trim().toLowerCase(), connectorType)
   );
+}
+
+/**
+ * Words that end a FROM clause in DuckDB. ON, USING and PIVOT are absent: they
+ * qualify the item before them, and a comma after them still continues the
+ * FROM list (`FROM a JOIN b ON true, 'data.csv'`).
+ */
+const duckdbFromClauseEnd = new Set([
+  "select", "where", "group", "order", "having", "limit", "offset", "qualify", "window",
+  "union", "intersect", "except", "returning", "set", "values", "sample",
+]);
+
+/**
+ * Words that, opening a statement or a parenthesized query, take a table
+ * operand directly: `SUMMARIZE 'data.csv'`, `DESCRIBE 'data.csv'`,
+ * `PIVOT 'data.csv' ON x`. DuckDB replacement-scans a file there too.
+ */
+const duckdbSetOperator = new Set(["union", "intersect", "except"]);
+/** Words after which a new query, and so a statement-level PIVOT or UNPIVOT, can start. */
+const duckdbQueryLead = new Set(["explain", "analyze", "analyse", "summarize", "describe", "desc", ...duckdbSetOperator]);
+const duckdbStatementTableOperand = new Set([
+  "summarize", "describe", "desc", "show", "table", "pivot", "unpivot", "pivot_wider", "pivot_longer",
+]);
+
+/** Words that open a query, so a parenthesis starting with one holds a query, not function arguments. */
+const duckdbQueryStart = new Set([
+  "select", "with", "from", "values", "explain", "analyze", "analyse", ...duckdbStatementTableOperand,
+]);
+
+/**
+ * DuckDB table and scalar functions that read files, reach other systems or
+ * the environment, matched by pattern so an extension's own readers
+ * (`read_avro`, `st_readosm`, `bigquery_scan`, ...) need no list entry. Checked
+ * against every name in call position, quoted (`"read_text"(...)`) or not.
+ */
+const duckdbExternalFunction =
+  /^(?:read_[a-z0-9_]+|[a-z0-9_]+_scan|[a-z0-9_]+_scan_[a-z0-9_]+|[a-z0-9_]+_query|[a-z0-9_]*execute[a-z0-9_]*|[a-z0-9_]+_attach|st_read[a-z0-9_]*|parquet_[a-z0-9_]+|iceberg_[a-z0-9_]+|delta_[a-z0-9_]+|sniff_csv|glob|getenv|query|query_table|load_aws_credentials)$/;
+
+const duckdbEscapeHatchFunctions: ReadonlySet<string> = new Set(escapeHatchFunctionKeywords.duckdb ?? []);
+
+/**
+ * Whether a function name (unquoted, lowercased) reaches files, other systems
+ * or dynamic SQL: by pattern, or by its entry in the DuckDB escape-hatch list.
+ */
+function isDuckdbExternalFunction(name: string): boolean {
+  return duckdbExternalFunction.test(name) || duckdbEscapeHatchFunctions.has(name);
+}
+
+/**
+ * A double-quoted name that reads as a file rather than a table: a path
+ * separator, a URL scheme, or a file extension DuckDB scans by name.
+ */
+const duckdbFileLikeIdentifier =
+  /[\/\\]|^[a-z][a-z0-9+.-]+:|\.(?:csv|tsv|txt|parquet|json|jsonl|ndjson|xlsx|arrow|avro|db|duckdb|sqlite|ddb|gz|zst)$/i;
+
+interface DuckdbClauseLevel {
+  /** The level holds a query (top level, or a parenthesis opening with SELECT, FROM, ...). */
+  query: boolean | undefined;
+  inFrom: boolean;
+  expectTable: boolean;
+  /** Up to four words, most recent first, for UNION [ALL | DISTINCT] BY NAME. */
+  words: string[];
+  /** The last token named a FROM item, so a `:` after it makes it a prefix alias (`a: 'x.csv'`). */
+  tableItem: boolean;
+  /** A CTE's body just closed (`WITH a AS (...)`), so the next word starts the main query. */
+  cteEnd: boolean;
+}
+
+/**
+ * Whether DuckDB SQL reaches a file or another system in a way the keyword
+ * check cannot see:
+ * - a file named in table position: `FROM 'data.csv'`, `JOIN 's3://b/x.parquet'`,
+ *   `FROM t, '/etc/hosts'`, `SUMMARIZE 'data.csv'`. DuckDB replacement-scans
+ *   such a name. A string literal there is always a file; a double-quoted name
+ *   only when it looks like one, since `"my table"` is an ordinary identifier;
+ * - a call to a file- or network-reading function, under its own name or a
+ *   quoted one (`"read_text"('/etc/hosts')`), which the keyword check loses
+ *   once quoted names are stripped;
+ * - a name the connector has identified as a user-defined view or macro.
+ *   Reject matching identifiers regardless of qualification or position:
+ *   resolving the name through DuckDB could itself trigger the file access.
+ *
+ * Walks the comment/string-blanked text, tracking per parenthesis level
+ * whether it holds a query and whether the next item of a FROM clause is
+ * expected, so a string that is a function argument (`FROM range(1, 'x')`,
+ * `EXTRACT(YEAR FROM '2024-01-01'::DATE)`) or follows `IS DISTINCT FROM` does
+ * not count.
+ */
+export function hasDuckdbFileReference(sql: string, blockedNames?: DuckdbBlockedNames): boolean {
+  const blanked = blankCommentsAndStrings(sql, "duckdb");
+  const quoted = new Map(quotedRanges(sql, "duckdb").map((r) => [r.start, r]));
+  const newLevel = (query: boolean | undefined): DuckdbClauseLevel => ({
+    query,
+    inFrom: false,
+    expectTable: false,
+    words: [],
+    tableItem: false,
+    cteEnd: false,
+  });
+  const levels: DuckdbClauseLevel[] = [newLevel(true)];
+  const callFollows = (from: number): boolean => /^\s*\(/.test(blanked.substring(from));
+
+  let i = 0;
+  while (i < sql.length) {
+    const level = levels[levels.length - 1];
+    const range = quoted.get(i);
+    if (range) {
+      const body = sql.substring(range.start + 1, range.end - 1);
+      if (range.quote === '"') {
+        const name = body.replace(/""/g, '"').toLowerCase();
+        if (blockedNames?.has(name)) return true;
+        if (callFollows(range.end)) {
+          if (isDuckdbExternalFunction(name)) return true;
+        } else if (level.expectTable && duckdbFileLikeIdentifier.test(body)) return true;
+      } else if (level.expectTable) {
+        return true;
+      }
+      level.tableItem = level.expectTable && range.quote === '"';
+      level.expectTable = false;
+      level.query ??= false;
+      i = range.end;
+      continue;
+    }
+    const ch = blanked[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "(") {
+      // A subquery or a function's arguments: its own clause context, a
+      // query only if its first word opens one. A parenthesis in table
+      // position is a subquery or a table group (`FROM (a JOIN 'x.csv')`):
+      // it starts expecting a table, and a SELECT inside ends that as usual.
+      const tableGroup = level.expectTable;
+      level.expectTable = false;
+      levels.push(
+        tableGroup
+          ? { query: true, inFrom: true, expectTable: true, words: [], tableItem: false, cteEnd: false }
+          : newLevel(undefined)
+      );
+      i++;
+      continue;
+    }
+    if (ch === "[" || ch === "{") {
+      // A list or struct literal: its commas separate values, not FROM items.
+      level.expectTable = false;
+      levels.push(newLevel(false));
+      i++;
+      continue;
+    }
+    if (ch === ")" || ch === "]" || ch === "}") {
+      if (levels.length > 1) {
+        const child = levels.pop()!;
+        // `((SELECT 1) UNION ALL SELECT * FROM 'x.csv')`: a level that opens
+        // with a parenthesized query is a query itself.
+        const parent = levels[levels.length - 1];
+        if (parent.query === undefined && child.query) {
+          parent.query = true;
+        }
+        parent.tableItem = false;
+        parent.cteEnd = parent.words[0] === "as" || parent.words[0] === "materialized";
+      }
+      i++;
+      continue;
+    }
+    if (ch === ":" && blanked[i + 1] !== ":" && blanked[i - 1] !== ":" && level.tableItem) {
+      // DuckDB's prefix alias: `FROM alias: 'data.csv'` still names a table.
+      level.tableItem = false;
+      level.expectTable = true;
+      i++;
+      continue;
+    }
+    if (ch === ";") {
+      levels.length = 1;
+      levels[0] = newLevel(true);
+      i++;
+      continue;
+    }
+    if (ch === ",") {
+      level.tableItem = false;
+      level.cteEnd = false;
+      level.expectTable = level.inFrom;
+      i++;
+      continue;
+    }
+    const word = scanPostgresIdentifier(blanked, i);
+    if (word) {
+      const lower = blanked.substring(i, word.end).toLowerCase();
+      // A reserved word can name a view or macro when quoted (handled
+      // above) or after a qualifier, e.g. main.select. Otherwise it is SQL.
+      const blocked = blockedNames?.get(lower);
+      if (
+        blocked === "identifier" ||
+        (blocked === "reserved" && blanked.slice(0, i).trimEnd().endsWith("."))
+      ) {
+        return true;
+      }
+      i = word.end;
+      if (callFollows(i) && isDuckdbExternalFunction(lower)) {
+        return true;
+      }
+      const wasExpectingTable = level.expectTable;
+      // Where a query can start: the level's first word, after EXPLAIN,
+      // SUMMARIZE or DESCRIBE, after a set operator, or after a CTE list.
+      const [prev, before, modifier, operator] = level.words;
+      const byName = prev === "name" && before === "by" &&
+        (modifier === "union" || ((modifier === "all" || modifier === "distinct") && operator === "union"));
+      const opening =
+        level.words.length === 0 ||
+        level.cteEnd ||
+        byName ||
+        duckdbQueryLead.has(prev) ||
+        ((prev === "all" || prev === "distinct") && duckdbSetOperator.has(before));
+      level.cteEnd = false;
+      if (level.query === undefined) {
+        level.query = duckdbQueryStart.has(lower);
+      }
+      const distinctFrom =
+        level.words[0] === "distinct" && (level.words[1] === "is" || level.words[1] === "not");
+      if (level.query && lower === "from" && !distinctFrom) {
+        level.inFrom = true;
+        level.expectTable = true;
+      } else if (level.query && lower === "join") {
+        level.inFrom = true;
+        level.expectTable = true;
+      } else if (level.query && lower === "table") {
+        // TABLE <name> is a query on its own wherever it appears
+        // (`... UNION ALL TABLE 'x.csv'`, `SUMMARIZE TABLE 'x.csv'`).
+        level.inFrom = true;
+        level.expectTable = true;
+      } else if (level.query && opening && duckdbStatementTableOperand.has(lower)) {
+        level.inFrom = true;
+        level.expectTable = true;
+      } else {
+        if (duckdbFromClauseEnd.has(lower)) level.inFrom = false;
+        level.expectTable = false;
+      }
+      level.tableItem = wasExpectingTable && !level.expectTable;
+      level.words.unshift(lower);
+      if (level.words.length > 4) level.words.pop();
+      continue;
+    }
+    level.expectTable = false;
+    level.tableItem = false;
+    level.cteEnd = false;
+    level.query ??= false;
+    i++;
+  }
+  return false;
 }
 
 function checkReadOnly(cleanedSQL: string, connectorType: ConnectorType | string): boolean {
@@ -456,8 +796,13 @@ function checkReadOnly(cleanedSQL: string, connectorType: ConnectorType | string
     }
   }
 
-  // SELECT/WITH ... INTO writes data (creates tables or writes to files)
-  if ((firstWord === "select" || firstWord === "with") && selectIntoPattern.test(cleanedSQL)) {
+  // SELECT/WITH ... INTO writes data (creates tables or writes to files).
+  // DuckDB has no SELECT INTO; its INTO is UNPIVOT's `INTO NAME k VALUE v`.
+  if (
+    connectorType !== "duckdb" &&
+    (firstWord === "select" || firstWord === "with") &&
+    selectIntoPattern.test(cleanedSQL)
+  ) {
     return false;
   }
 

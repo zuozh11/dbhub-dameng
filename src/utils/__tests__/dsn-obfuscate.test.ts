@@ -69,6 +69,13 @@ describe('DSN Obfuscation Utilities', () => {
   });
 
   describe('getDatabaseTypeFromDSN', () => {
+    it('keeps both Dameng and upstream DuckDB protocols registered', () => {
+      expect(getDatabaseTypeFromDSN('dameng://user:password@localhost:5236')).toBe('dameng');
+      expect(getDefaultPortForType('dameng')).toBe(5236);
+      expect(getDatabaseTypeFromDSN('duckdb:///:memory:')).toBe('duckdb');
+      expect(getDefaultPortForType('duckdb')).toBeUndefined();
+    });
+
     // The scheme-to-type mapping of every supported scheme is asserted through
     // parseConnectionInfoFromDSN below, which returns it as `type`.
     it.each([
