@@ -21,6 +21,7 @@ import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
 import {
   LEADING_SQL_NOISE,
   blankCommentsAndStrings,
+  splitSQLStatements,
   stripCommentsAndStrings,
 } from "../../utils/sql-parser.js";
 import { isReadOnlySQL } from "../../utils/allowed-keywords.js";
@@ -30,11 +31,39 @@ import { resolveOracleThick } from "../../config/env.js";
 
 /**
  * End-to-end tracing attributes for V$SESSION / ASH: `module` is the DBHub
- * tool family that issued the call, `action` the connector method.
+ * tool family that issued the call, `action` the connector method — or, for
+ * statements run through executeSQL, the name of the tool that sent them (see
+ * actionFor). This is Oracle's channel for statement attribution; no comment
+ * is added to the SQL, whose text is what a cursor is shared by.
  */
 interface SessionTag {
   module: "connect" | "execute_sql" | "explain_sql" | "search_objects" | "health_check";
   action: string;
+}
+
+// What DBMS_APPLICATION_INFO documents for an action. Recent servers keep 64
+// bytes, but an older client library refuses a longer value outright.
+const MAX_ACTION_BYTES = 32;
+
+/**
+ * The session action for a tool's statements: the tool's name, cut to what
+ * the server keeps without splitting a character (a custom tool's name can be
+ * any text), or `fallback` for a caller that names no tool.
+ */
+function actionFor(toolName: string | undefined, fallback: string): string {
+  if (!toolName) {
+    return fallback;
+  }
+  let bytes = 0;
+  let end = 0;
+  for (const character of toolName) {
+    bytes += Buffer.byteLength(character);
+    if (bytes > MAX_ACTION_BYTES) {
+      break;
+    }
+    end += character.length;
+  }
+  return toolName.slice(0, end);
 }
 
 /** What the DSN parser hands to the connector. */
@@ -204,21 +233,6 @@ export class OracleConnector implements Connector {
   private defaultSchema = "";
   // Source ID is set by ConnectorManager after cloning
   private sourceId: string = "default";
-
-  /**
-   * Leading keywords of a statement whose body is PL/SQL. Such a statement
-   * ends at the semicolon that closes its outermost BEGIN ... END, not at
-   * the first semicolon (see splitStatements).
-   */
-  private static readonly PLSQL_BODY =
-    /^(?:begin|declare|create\s+(?:or\s+replace\s+)?(?:(?:editionable|noneditionable)\s+)?(?:procedure|function|trigger))\b/i;
-
-  /**
-   * Package specs/bodies and type bodies: `IS ... END name;` with no BEGIN
-   * of their own at the top level, so the IS/AS opens the block.
-   */
-  private static readonly PLSQL_UNIT =
-    /^create\s+(?:or\s+replace\s+)?(?:(?:editionable|noneditionable)\s+)?(?:package(?:\s+body)?|type\s+body)\b/i;
 
   getId(): string {
     return this.sourceId;
@@ -817,12 +831,20 @@ export class OracleConnector implements Connector {
   async executeSQL(sqlQuery: string, options: ExecuteOptions, parameters?: any[]): Promise<SQLResult> {
     const afterNoise = sqlQuery.replace(LEADING_SQL_NOISE, "");
     if (/^explain\b/i.test(afterNoise)) {
-      return this.explainQuery(afterNoise.slice("explain".length), options.readonly, parameters);
+      return this.explainQuery(
+        afterNoise.slice("explain".length),
+        options.readonly,
+        parameters,
+        options.toolName
+      );
     }
 
-    const statements = OracleConnector.splitStatements(afterNoise);
+    const statements = splitSQLStatements(sqlQuery, "oracle");
 
-    const connection = await this.acquire({ module: "execute_sql", action: "executeSQL" });
+    const connection = await this.acquire({
+      module: "execute_sql",
+      action: actionFor(options.toolName, "executeSQL"),
+    });
     try {
       // Engine-level read-only enforcement: a READ ONLY transaction makes the
       // server itself reject DML (ORA-01456). DDL is not covered by it (DDL
@@ -874,87 +896,6 @@ export class OracleConnector implements Connector {
   }
 
   /**
-   * Split a batch into the statements Oracle executes one per round trip.
-   *
-   * Plain SQL ends at a top-level semicolon, which is stripped: Oracle
-   * rejects a trailing `;` on a SQL statement (ORA-00933). A PL/SQL block,
-   * or the DDL that creates one, *requires* its semicolons and is sent
-   * whole: it ends at the `;` that closes its outermost BEGIN ... END
-   * (depth-tracked over `begin`/`case` ... `end`, with `end if` / `end loop`
-   * neutral), or at a SQL*Plus `/` line, which is dropped either way. The
-   * scan runs on the comment/string-blanked text so nothing inside a
-   * literal or comment counts.
-   */
-  static splitStatements(sql: string): string[] {
-    const blanked = blankCommentsAndStrings(sql, "oracle");
-    const statements: string[] = [];
-    // Whitespace and SQL*Plus `/` terminator lines between statements.
-    const boundary = /(?:\s|\/(?=[ \t]*(?:\r?\n|$)))*/y;
-    // Plain SQL ends at a `;` or a `/` line.
-    const plainEnd = /;|^[ \t]*\/[ \t]*$/gm;
-    // PL/SQL block-depth tokens. `begin`, `case` and `compound trigger` open
-    // depth; `end if` / `end loop` close constructs that never opened depth,
-    // so they are neutral; every other `end` (bare, `end case`, a compound
-    // trigger's `end before statement` & co.) closes one level.
-    const token = /\b(begin|case|end|compound\s+trigger)\b(?:\s+(if|loop|case))?|;|^[ \t]*\/[ \t]*$/gim;
-
-    const push = (start: number, end: number) => {
-      const text = sql.slice(start, end).trim();
-      if (text) statements.push(text);
-    };
-
-    let i = 0;
-    while (i < blanked.length) {
-      boundary.lastIndex = i;
-      i += boundary.exec(blanked)![0].length;
-      if (i >= blanked.length) break;
-      const start = i;
-
-      const rest = blanked.slice(i);
-      const isUnit = OracleConnector.PLSQL_UNIT.test(rest);
-      if (!isUnit && !OracleConnector.PLSQL_BODY.test(rest)) {
-        plainEnd.lastIndex = i;
-        const m = plainEnd.exec(blanked);
-        const end = m?.index ?? blanked.length;
-        push(start, end);
-        i = end + (m?.[0] === ";" ? 1 : 0);
-        continue;
-      }
-
-      // PL/SQL: ends at the `;` closing the outermost block (kept), or at a
-      // `/` line or end of input.
-      let depth = isUnit ? 1 : 0;
-      let opened = isUnit;
-      let end = blanked.length;
-      token.lastIndex = i;
-      let m: RegExpExecArray | null;
-      while ((m = token.exec(blanked)) !== null) {
-        if (m[0] === ";") {
-          if (opened && depth === 0) {
-            end = m.index + 1;
-            break;
-          }
-        } else if (m[1] === undefined) {
-          end = m.index; // `/` terminator line
-          break;
-        } else {
-          const keyword = m[1].toLowerCase();
-          const closes = m[2]?.toLowerCase();
-          if (keyword !== "end") {
-            depth++;
-            opened = true;
-          } else if (closes === undefined || closes === "case") {
-            depth--;
-          }
-        }
-      }
-      push(start, end);
-      i = end;
-    }
-    return statements;
-  }
-
-  /**
    * Run `EXPLAIN PLAN FOR <statement>` and return the formatted plan.
    *
    * EXPLAIN PLAN parses and optimizes the statement without executing it. It
@@ -968,7 +909,8 @@ export class OracleConnector implements Connector {
   private async explainQuery(
     afterExplain: string,
     readonly?: boolean,
-    parameters?: any[]
+    parameters?: any[],
+    toolName?: string
   ): Promise<SQLResult> {
     const innerQuery = afterExplain
       .replace(/^\s*plan\b(?:\s+set\s+statement_id\s*=\s*'[^']*')?\s+for\b/i, "")
@@ -988,7 +930,7 @@ export class OracleConnector implements Connector {
 
     // STATEMENT_ID is VARCHAR2(30); this is well within it.
     const statementId = `dbhub_${Math.random().toString(36).slice(2, 14)}`;
-    const tag: SessionTag = { module: "explain_sql", action: "explainQuery" };
+    const tag: SessionTag = { module: "explain_sql", action: actionFor(toolName, "explainQuery") };
     return this.withConnection(tag, async (connection) => {
       try {
         await connection.execute(

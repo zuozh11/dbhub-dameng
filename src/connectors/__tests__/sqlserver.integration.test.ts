@@ -425,6 +425,32 @@ describe('SQL Server Connector Integration Tests', () => {
       }
     });
 
+    it('should describe objects whose names are outside the database code page', async () => {
+      const { connector } = sqlServerTest;
+      await execute('CREATE SCHEMA [销售]');
+      await execute('CREATE TABLE [销售].[客户] (id INT CONSTRAINT [主键] PRIMARY KEY, [名称] NVARCHAR(20))');
+      await execute('CREATE VIEW [销售].[视图] AS SELECT id FROM [销售].[客户]');
+      await execute('CREATE PROCEDURE [销售].[过程] @id INT AS SELECT @id AS id');
+      await execute(`
+        EXEC sp_addextendedproperty
+          @name = N'MS_Description', @value = N'客户表',
+          @level0type = N'SCHEMA', @level0name = N'销售',
+          @level1type = N'TABLE',  @level1name = N'客户'
+      `);
+
+      expect(await connector.getTables('销售')).toEqual(['客户']);
+      expect(await connector.getViews('销售')).toEqual(['视图']);
+      expect((await connector.getTableSchema('客户', '销售')).map((c) => c.column_name)).toEqual(['id', '名称']);
+      expect((await connector.getTableIndexes('客户', '销售')).map((i) => i.index_name)).toEqual(['主键']);
+      expect(await connector.getTableComment!('客户', '销售')).toBe('客户表');
+      expect(await connector.getStoredProcedures('销售')).toEqual(['过程']);
+      expect(await connector.getStoredProcedureDetail('过程', '销售')).toMatchObject({
+        procedure_name: '过程',
+        parameter_list: '@id IN int',
+        definition: expect.stringContaining('[过程]'),
+      });
+    });
+
     it('should return the rows of a write with an OUTPUT clause as its only result set', async () => {
       const result = await execute(`
         INSERT INTO users (name, email, age) 
@@ -553,6 +579,89 @@ describe('SQL Server Connector Integration Tests', () => {
       } finally {
         await execute('DROP PROCEDURE dbo.max_rows_probe');
       }
+    });
+  });
+
+  describe('statement attribution', () => {
+    const sqlComment = "action='execute_sql',application='dbhub',client='vitest'";
+    // The text of the batch this session is running, as a DBA's live view shows it.
+    const SELF =
+      'SELECT t.text AS q FROM sys.dm_exec_requests r CROSS APPLY sys.dm_exec_sql_text(r.sql_handle) t WHERE r.session_id = @@SPID';
+
+    it('identifies the connection as dbhub', async () => {
+      // The version is only set by the server entry point, never under test.
+      const result = await sqlServerTest.connector.executeSQL('SELECT APP_NAME() AS app', {});
+      expect(result.resultSets[0].rows).toEqual([{ app: 'dbhub' }]);
+    });
+
+    it('appends the tag to the statement the server sees', async () => {
+      const result = await sqlServerTest.connector.executeSQL(SELF, { sqlComment });
+      expect(result.resultSets[0].rows[0].q).toContain(`${SELF}\n/*${sqlComment}*/`);
+      expect(result.resultSets[0].sql).toBe(SELF);
+    });
+
+    it('sends the statement as written without a tag', async () => {
+      const result = await sqlServerTest.connector.executeSQL(SELF, {});
+      expect(result.resultSets[0].rows[0].q).not.toContain('application=');
+    });
+
+    it('tags every statement of a read-only batch, with the row limit', async () => {
+      const result = await sqlServerTest.connector.executeSQL(
+        `SELECT name FROM users ORDER BY id; ${SELF};`,
+        { sqlComment, maxRows: 2, readonly: true }
+      );
+      expect(result.resultSets).toHaveLength(2);
+      expect(result.resultSets[0].rows).toHaveLength(2);
+      expect(result.resultSets[0].truncated).toBe(true);
+      // The live view shows the whole batch, so both tags are in it.
+      const seen: string = result.resultSets[1].rows[0].q;
+      expect(seen.split(`/*${sqlComment}*/`)).toHaveLength(3);
+    });
+
+    it('works with bound parameters and a trailing line comment', async () => {
+      const result = await sqlServerTest.connector.executeSQL(
+        `SELECT @p1 AS n, (${SELF}) AS q -- note`,
+        { sqlComment },
+        [7]
+      );
+      expect(result.resultSets[0].rows[0].n).toBe(7);
+      expect(result.resultSets[0].rows[0].q).toContain(`-- note\n/*${sqlComment}*/`);
+    });
+
+    it('leaves a call that defines stored code untagged', async () => {
+      try {
+        await sqlServerTest.connector.executeSQL(
+          'CREATE OR ALTER PROCEDURE dbo.attribution_probe AS BEGIN SELECT 1 AS a; SELECT 2 AS b; END',
+          { sqlComment }
+        );
+        const result = await sqlServerTest.connector.executeSQL(
+          "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.attribution_probe')) AS def",
+          {}
+        );
+        expect(result.resultSets[0].rows[0].def).toContain('attribution_probe');
+        expect(result.resultSets[0].rows[0].def).not.toContain('application=');
+      } finally {
+        await sqlServerTest.connector.executeSQL('DROP PROCEDURE IF EXISTS dbo.attribution_probe', {});
+      }
+    });
+
+    it.each(['SELECT 1 /* left open', "SELECT 'left open", 'SELECT 1 AS [left open'])(
+      'still rejects %j',
+      async (statement) => {
+        await expect(sqlServerTest.connector.executeSQL(statement, { sqlComment })).rejects.toThrow();
+        await expect(
+          sqlServerTest.connector.executeSQL(statement, { sqlComment, maxRows: 5, readonly: true })
+        ).rejects.toThrow();
+      }
+    );
+
+    it.each(['EXPLAIN', 'EXPLAIN ANALYZE'])('returns a plan for a tagged %s', async (prefix) => {
+      const result = await sqlServerTest.connector.executeSQL(
+        `${prefix} SELECT * FROM users WHERE age > 30`,
+        { readonly: true, sqlComment }
+      );
+      expect(result.resultSets[0].rows).toHaveLength(1);
+      expect(result.resultSets[0].rows[0].plan).toContain('ShowPlanXML');
     });
   });
 

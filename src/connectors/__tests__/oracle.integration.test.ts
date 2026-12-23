@@ -2,6 +2,7 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { OracleDbContainer, StartedOracleDbContainer } from '@testcontainers/oraclefree';
 import { OracleConnector } from '../oracle/index.js';
 import { IntegrationTestBase, type TestContainer, type DatabaseTestConfig } from './shared/integration-test-base.js';
+import { policyFromReadonly, sqlVerdict } from '../../utils/sql-access-policy.js';
 import type { Connector } from '../interface.js';
 
 // Oracle Database 23ai Free. The `faststart` variant ships with the database
@@ -225,6 +226,21 @@ describe('Oracle Connector Integration Tests', () => {
       expect(result.resultSets[1].rows).toEqual([{ ONLY: 'one' }]);
     });
 
+    // The server's READ ONLY transaction does not stop DDL, so the read-only
+    // check has to see every statement the connector would send.
+    it('runs a batch divided by `/` lines, which the read-only check refuses when one is DDL', async () => {
+      const drop = 'SELECT 1 AS n FROM dual\n/\nDROP TABLE slash_victim';
+      await oracleTest.connector.executeSQL('CREATE TABLE slash_victim (id NUMBER)', {});
+
+      expect(sqlVerdict(policyFromReadonly(true), drop, 'oracle')).toBe('deny');
+
+      const result = await oracleTest.connector.executeSQL(drop, {});
+      expect(result.resultSets).toHaveLength(2);
+      await expect(
+        oracleTest.connector.executeSQL('SELECT * FROM slash_victim', {})
+      ).rejects.toMatchObject({ code: 'ORA-00942' });
+    });
+
     it('fetches BLOB columns as Buffers and preserves driver error codes', async () => {
       const blob = await oracleTest.connector.executeSQL(
         "SELECT TO_BLOB(HEXTORAW('DEADBEEF')) AS b FROM dual",
@@ -298,6 +314,38 @@ describe('Oracle Connector Integration Tests', () => {
     it('keeps a q-quoted literal intact', async () => {
       const result = await oracleTest.connector.executeSQL(`SELECT q'[it's; fine]' AS s FROM dual`, {});
       expect(result.resultSets[0].rows).toEqual([{ S: "it's; fine" }]);
+    });
+  });
+
+  describe('Oracle-specific: statement attribution', () => {
+    const ACTION = "SELECT SYS_CONTEXT('USERENV', 'MODULE') AS m, SYS_CONTEXT('USERENV', 'ACTION') AS a FROM dual";
+
+    it('reports the calling tool as the session action', async () => {
+      const tagged = await oracleTest.connector.executeSQL(ACTION, { toolName: 'salary_search', readonly: true });
+      expect(tagged.resultSets[0].rows).toEqual([{ M: 'execute_sql', A: 'salary_search' }]);
+      expect(tagged.resultSets[0].sql).toBe(ACTION);
+
+      // A caller that names no tool does not inherit the pooled session's last one.
+      const untagged = await oracleTest.connector.executeSQL(ACTION, {});
+      expect(untagged.resultSets[0].rows).toEqual([{ M: 'execute_sql', A: 'executeSQL' }]);
+    });
+
+    it('cuts a long tool name to 32 bytes without splitting a character', async () => {
+      const ascii = await oracleTest.connector.executeSQL(ACTION, { toolName: `execute_sql_${'a'.repeat(30)}` });
+      expect(ascii.resultSets[0].rows[0].A).toBe(`execute_sql_${'a'.repeat(20)}`);
+
+      // 1 + 11 x 3 bytes: the eleventh character would end past the limit.
+      const wide = await oracleTest.connector.executeSQL(ACTION, { toolName: `a${'日'.repeat(11)}` });
+      expect(wide.resultSets[0].rows[0].A).toBe(`a${'日'.repeat(10)}`);
+    });
+
+    it('still explains when called for a named tool', async () => {
+      const result = await oracleTest.connector.executeSQL(
+        'EXPLAIN SELECT * FROM users WHERE id = 1',
+        { readonly: true, toolName: 'explain_sql', sqlComment: "action='explain_sql',application='dbhub'" }
+      );
+      expect(result.resultSets[0].rows[0].plan).toContain('USERS');
+      expect(result.resultSets[0].rows[0].plan).not.toContain('application=');
     });
   });
 
