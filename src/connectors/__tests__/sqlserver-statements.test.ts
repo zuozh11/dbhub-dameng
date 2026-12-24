@@ -14,20 +14,16 @@ describe('SQLServerConnector: what reaches the driver', () => {
   const tag = `\n/*${sqlComment}*/`;
   const emptyResult = { recordsets: [], rowsAffected: [] };
 
-  let queries: string[];
-  let batches: string[];
+  const requests: { text: string; parameters: sql.IRequestParameters }[] = [];
 
   beforeEach(() => {
-    queries = [];
-    batches = [];
-    vi.spyOn(sql.Request.prototype, 'query').mockImplementation(async (text: unknown) => {
-      queries.push(text as string);
+    requests.length = 0;
+    const record = async function (this: sql.Request, text: string) {
+      requests.push({ text, parameters: this.parameters });
       return emptyResult;
-    });
-    vi.spyOn(sql.Request.prototype, 'batch').mockImplementation(async (text: unknown) => {
-      batches.push(text as string);
-      return emptyResult;
-    });
+    };
+    vi.spyOn(sql.Request.prototype, 'query').mockImplementation(record as never);
+    vi.spyOn(sql.Request.prototype, 'batch').mockImplementation(record as never);
     // `begin` is overloaded (callback and promise forms); the connector awaits it.
     const begin = async function (this: sql.Transaction): Promise<sql.Transaction> {
       return this;
@@ -57,12 +53,10 @@ describe('SQLServerConnector: what reaches the driver', () => {
   }
 
   async function sentFor(statement: string, options: ExecuteOptions, parameters?: unknown[]): Promise<string> {
+    requests.length = 0;
     await connectedConnector().executeSQL(statement, options, parameters);
-    const sent = [...queries, ...batches];
-    queries = [];
-    batches = [];
-    // An EXPLAIN sends its session toggle first; the statement is the last batch.
-    return sent[sent.length - 1];
+    // EXPLAIN sends its session toggle first.
+    return requests.at(-1)!.text;
   }
 
   it.each([
@@ -81,6 +75,25 @@ describe('SQLServerConnector: what reaches the driver', () => {
     expect(await sentFor('SELECT 1;', { sqlComment })).toBe(`SELECT 1${tag};`);
     expect(await sentFor('SELECT 1 -- note', { sqlComment })).toBe(`SELECT 1 -- note${tag}`);
     expect(await sentFor('SELECT @p1 AS n', { sqlComment, readonly: true }, [7])).toBe(`SELECT @p1 AS n${tag}`);
+  });
+
+  it.each([
+    ['ASCII text', 'Tokyo', sql.VarChar],
+    ['text outside the code page', '東京', sql.NVarChar],
+    ['accented text', 'Zoë', sql.NVarChar],
+    ['an array as JSON', ['東京'], sql.NVarChar, '["東京"]'],
+    ['an object as JSON', { city: '東京' }, sql.NVarChar, '{"city":"東京"}'],
+    ['a boolean', false, sql.Bit],
+    ['a 32-bit integer', 2147483647, sql.Int],
+    ['a larger integer', 2147483648, sql.BigInt],
+    ['a smaller integer', -2147483649, sql.BigInt],
+    ['a fraction', 1.5, sql.Float],
+    ['NULL', null, sql.VarChar],
+  ])('binds %s with a type that keeps the value', async (_name, value, type, encoded?: string) => {
+    for (const statement of ['SELECT @p1 AS v', 'EXPLAIN SELECT @p1 AS v']) {
+      await sentFor(statement, {}, [value]);
+      expect(requests.at(-1)!.parameters.p1, statement).toMatchObject({ type, value: encoded ?? value });
+    }
   });
 
   it('tags each statement of a batch', async () => {
@@ -134,7 +147,22 @@ describe('SQLServerConnector: what reaches the driver', () => {
     await expect(
       connectedConnector().executeSQL('EXPLAIN ANALYZE EXEC sp_who', { readonly: true, sqlComment })
     ).rejects.toThrow(/dynamic SQL/);
-    expect([...queries, ...batches]).toEqual([]);
+    expect(requests).toEqual([]);
+  });
+
+  // What the rolled-back transaction would not undo, refused before it opens
+  // even if the classifier in front of the connector let it through.
+  it.each([
+    ['SELECT 1DELETE FROM t SELECT 2COMMIT', /transaction control/],
+    ["SELECT 1.0e0exec('DROP TABLE t')", /dynamic SQL/],
+    ['SELECT 1 a USE master', /USE is not allowed/],
+    ['SELECT 1USE master', /USE is not allowed/],
+    ['SELECT 1 a DBCC FREEPROCCACHE', /DBCC is not allowed/],
+    ['SELECT NEXT VALUE FOR s', /NEXT VALUE FOR/],
+    ["SELECT * FROM [OPENQUERY](s, 'x')", /pass-through/],
+  ])('refuses %s in read-only mode', async (statement, message) => {
+    await expect(connectedConnector().executeSQL(statement, { readonly: true })).rejects.toThrow(message);
+    expect(requests).toEqual([]);
   });
 
   describe('EXPLAIN', () => {

@@ -75,6 +75,24 @@ export abstract class MySQLFamilyIntegrationTest<
       supportsComments: true,
       beginTransaction: 'START TRANSACTION',
       readonlyWriteError: /read only|read-only/i,
+      valueFormat: {
+        expressions: {
+          date: "CAST('2024-03-01' AS DATE)",
+          timestamp: "CAST('2024-03-01 12:34:56' AS DATETIME)",
+          timestampMicros: "CAST('2024-03-01 12:34:56.123456' AS DATETIME(6))",
+          // No timezone-aware type: TIMESTAMP is read back as a time of day in
+          // the session's time zone, like DATETIME.
+          instant: null,
+          time: "CAST('12:34:56' AS TIME)",
+          bigInteger: 'CAST(9007199254740993 AS SIGNED)',
+          binary: "UNHEX('48656c6c6f')",
+          nullDate: 'CAST(NULL AS DATE)',
+        },
+        knownGaps: {
+          timestamp: 'an ISO 8601 instant, read in the host timezone or the `timezone` option',
+          timestampMicros: 'an ISO 8601 instant with milliseconds only',
+        },
+      },
     });
   }
 
@@ -153,6 +171,19 @@ export abstract class MySQLFamilyIntegrationTest<
     this.createSSLTests(traits.ssl);
 
     describe('MySQL-family Features', () => {
+      it('should keep integers above 2^53 inside a JSON column exact', async () => {
+        const result = await this.connector.executeSQL(
+          `CREATE TEMPORARY TABLE json_ids (doc JSON);
+           INSERT INTO json_ids VALUES ('{"id": 9007199254740993, "n": 1, "city": "東京"}'), (NULL);
+           SELECT doc FROM json_ids ORDER BY doc IS NULL`,
+          {}
+        );
+        expect(result.resultSets.at(-1)?.rows).toEqual([
+          { doc: { id: '9007199254740993', n: 1, city: '東京' } },
+          { doc: null },
+        ]);
+      });
+
       it('should exclude server-level system databases from getSchemas()', async () => {
         const schemas = await this.connector.getSchemas();
         expect(schemas).toContain('testdb');
@@ -435,6 +466,21 @@ export abstract class MySQLFamilyIntegrationTest<
           await this.connector.executeSQL(drop, {});
         }
       });
+    });
+
+    describe('timezone configuration', () => {
+      it.each(['+09:00', 'Z', '-08:00'])(
+        'should return DATE as stored with timezone %s',
+        async (timezone) => {
+          await this.withConnector({ timezone }, async (connector) => {
+            const result = await connector.executeSQL(
+              "SELECT CAST('2024-03-01' AS DATE) AS d, CAST(NULL AS DATE) AS missing",
+              {}
+            );
+            expect(result.resultSets[0].rows).toEqual([{ d: '2024-03-01', missing: null }]);
+          });
+        }
+      );
     });
 
     describe('charset / collation configuration', () => {

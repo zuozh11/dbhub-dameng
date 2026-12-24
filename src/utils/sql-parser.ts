@@ -65,16 +65,31 @@ function scanMultiLineComment(sql: string, i: number): SQLToken | null {
 }
 
 /**
+ * An executable comment holding nothing but SELECT modifiers, which does no harm
+ * whether the server runs it or skips it: with no quote, parenthesis, `;` or
+ * comment mark inside, it ends at the same place both ways. Matched on the raw
+ * text, so that nothing stripped out of a comment can make it look like one.
+ */
+const selectModifierComment =
+  /\/\*M?!\d*\s*(?:(?:sql_no_cache|sql_cache|sql_small_result|sql_big_result|sql_buffer_result|sql_calc_found_rows|straight_join|high_priority)\b\s*)+\*\//iy;
+
+/**
  * MySQL/MariaDB-specific multi-line comment scanner that preserves conditional comments.
  * MySQL conditional comments (`/*!nnnnn ... *\/`) and MariaDB-specific comments
  * (`/*M! ... *\/`) are executable. Stripping them would let malicious SQL bypass
  * read-only checks, so we return null to let them pass through as plain text.
+ * The exception is one that is harmless either way (selectModifierComment).
  */
 function scanMultiLineCommentMySQL(sql: string, i: number): SQLToken | null {
   if (sql[i] !== "/" || sql[i + 1] !== "*") { return null; }
   const next = sql[i + 2];
   const nextNext = sql[i + 3];
-  if (next === "!" || (next === "M" && nextNext === "!")) { return null; }
+  if (next === "!" || (next === "M" && nextNext === "!")) {
+    selectModifierComment.lastIndex = i;
+    return selectModifierComment.test(sql)
+      ? { type: TokenType.Comment, end: selectModifierComment.lastIndex }
+      : null;
+  }
   return scanMultiLineComment(sql, i);
 }
 
@@ -518,7 +533,11 @@ export function stripCommentsAndStringsAppendReadings(sql: string, dialect?: Con
   return [...new Set(getAppendScanners(dialect).map((scanToken) => stripWith(text, scanToken)))];
 }
 
-function stripWith(sql: string, scanToken: TokenScanner): string {
+function stripWith(
+  sql: string,
+  scanToken: TokenScanner,
+  replaceQuoted: (block: string) => string = () => " "
+): string {
   const parts: string[] = [];
   let plainStart = -1;
   let i = 0;
@@ -533,7 +552,9 @@ function stripWith(sql: string, scanToken: TokenScanner): string {
         parts.push(sql.substring(plainStart, i));
         plainStart = -1;
       }
-      parts.push(" ");
+      parts.push(
+        token.type === TokenType.QuotedBlock ? replaceQuoted(sql.substring(i, token.end)) : " "
+      );
     }
 
     i = token.end;
@@ -544,6 +565,28 @@ function stripWith(sql: string, scanToken: TokenScanner): string {
   }
 
   return parts.join("");
+}
+
+/** Characters that open a quoted name on some engine. A `'` only ever opens a string. */
+const NAME_QUOTES = new Set(['"', "`", "["]);
+
+/**
+ * stripCommentsAndStrings under every reading of the dialect, except that a
+ * quoted name made of word characters is kept, without its quotes, so a call
+ * reads the same quoted or not (`` `load_file`(...) ``). A quoted name holding a
+ * backslash, which some engines read as an escape, becomes a lone backslash.
+ * For read-only checks only: `"` counts as a name quote even where it opens a
+ * string, so a kept word may be a string's.
+ */
+export function stripKeepingQuotedNames(sql: string, dialect: ConnectorType): string[] {
+  const text = scanText(sql, dialect);
+  const keepName = (block: string): string => {
+    if (!NAME_QUOTES.has(block[0])) { return " "; }
+    const name = block.slice(1, -1);
+    if (name.includes("\\")) { return " \\ "; }
+    return /^[\w$#]+$/.test(name) ? ` ${name} ` : " ";
+  };
+  return [...new Set(getAllScanners(dialect).map((scanToken) => stripWith(text, scanToken, keepName)))];
 }
 
 /**
@@ -632,12 +675,14 @@ export function splitSQLStatementVariants(sql: string, dialect?: ConnectorType):
   return getAllScanners(dialect).map((scanToken) => splitWith(sql, scanToken, dialect));
 }
 
-/**
- * splitSQLStatements under every reading a server of the dialect might apply
- * (see getAppendScanners), the default reading first.
- */
-export function splitSQLStatementAppendReadings(sql: string, dialect?: ConnectorType): string[][] {
-  return getAppendScanners(dialect).map((scanToken) => splitWith(sql, scanToken, dialect));
+/** Rebuilding a batch is unsafe if a server setting can change which semicolons separate statements. */
+export function hasConsistentSplit(sql: string, statements: string[], dialect: ConnectorType): boolean {
+  if (!sql.includes(";")) return true;
+  // The caller already split with the default scanner.
+  return getAppendScanners(dialect).slice(1).every((scanToken) => {
+    const other = splitWith(sql, scanToken, dialect);
+    return other.length === statements.length && other.every((statement, i) => statement === statements[i]);
+  });
 }
 
 /**

@@ -1,6 +1,7 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { PostgreSqlContainer, type StartedPostgreSqlContainer } from '@testcontainers/postgresql';
 import { PostgresConnector } from '../postgres/index.js';
+import { ConnectorManager } from '../manager.js';
 import { IntegrationTestBase, type DatabaseTestConfig } from './shared/integration-test-base.js';
 import { settle, waitFor } from './shared/query-timeout-helpers.js';
 import { CLIENT_QUERY_TIMEOUT_GRACE_MS } from '../../utils/query-timeout.js';
@@ -20,6 +21,18 @@ class PostgreSQLIntegrationTest extends IntegrationTestBase<StartedPostgreSqlCon
       expectedStoredProcedures: ['get_user_count', 'calculate_total_age'],
       supportsComments: true,
       readonlyWriteError: /read-only transaction/i,
+      valueFormat: {
+        expressions: {
+          date: "DATE '2024-03-01'",
+          timestamp: "TIMESTAMP '2024-03-01 12:34:56'",
+          timestampMicros: "TIMESTAMP '2024-03-01 12:34:56.123456'",
+          instant: "TIMESTAMPTZ '2024-03-01 12:34:56+09'",
+          time: "TIME '12:34:56'",
+          bigInteger: '9007199254740993::bigint',
+          binary: "decode('48656c6c6f', 'hex')",
+          nullDate: 'NULL::date',
+        },
+      },
     };
     super(config);
   }
@@ -162,6 +175,17 @@ describe('PostgreSQL Connector Integration Tests', () => {
 
   postgresTest.createCommonTests();
   postgresTest.createSSLTests();
+
+  it('connects directly through ConnectorManager without an SSH tunnel', async () => {
+    const manager = new ConnectorManager();
+    try {
+      await manager.connectWithSources([{ id: 'test', type: 'postgres', dsn: postgresTest.connectionString }]);
+      const result = await manager.getConnector().executeSQL('SELECT 1 AS test', {});
+      expect(result.resultSets[0].rows).toEqual([{ test: 1 }]);
+    } finally {
+      await manager.disconnect();
+    }
+  });
 
   describe('index metadata', () => {
     it.each([
@@ -321,6 +345,51 @@ describe('PostgreSQL Connector Integration Tests', () => {
       expect(result.resultSets[0].rows[0].name).toBe('Returning Test');
     });
 
+    it('should keep integers above 2^53 inside json and jsonb exact', async () => {
+      const result = await postgresTest.connector.executeSQL(
+        `SELECT
+           '{"id": 9007199254740993}'::json AS j,
+           '{"id": 9007199254740993, "n": 1}'::jsonb AS b,
+           ARRAY['{"id": 9007199254740993}'::jsonb, NULL] AS arr`,
+        {}
+      );
+      expect(result.resultSets[0].rows).toEqual([
+        {
+          j: { id: '9007199254740993' },
+          b: { id: '9007199254740993', n: 1 },
+          arr: [{ id: '9007199254740993' }, null],
+        },
+      ]);
+    });
+
+    it('should name the type of array, enum and other user-defined columns', async () => {
+      const { connector } = postgresTest;
+      await connector.executeSQL(`
+        CREATE TYPE ticket_status AS ENUM ('open', 'closed');
+        CREATE TYPE test_schema.address AS (street text, city text);
+        CREATE TABLE tickets (
+          id bigint,
+          title varchar(200),
+          status ticket_status,
+          tags text[],
+          codes varchar(20)[],
+          history ticket_status[],
+          address test_schema.address
+        );
+      `, {});
+
+      const columns = await connector.getTableSchema('tickets');
+      expect(columns.map((c) => [c.column_name, c.data_type])).toEqual([
+        ['id', 'bigint'],
+        ['title', 'character varying'],
+        ['status', 'ticket_status'],
+        ['tags', 'text[]'],
+        ['codes', 'character varying(20)[]'],
+        ['history', 'ticket_status[]'],
+        ['address', 'test_schema.address'],
+      ]);
+    });
+
     it('should return date/timestamp values verbatim, not shifted by the host timezone', async () => {
       // Regression test for https://github.com/bytebase/dbhub/issues/416
       const result = await postgresTest.connector.executeSQL(
@@ -356,9 +425,105 @@ describe('PostgreSQL Connector Integration Tests', () => {
       expect(row.span_arr).toBe('{"1 day",-01:30:00}');
     });
 
+    it('known gap: date and time text follows the session DateStyle and IntervalStyle', async () => {
+      // The value-format contract (see createValueFormatTests) fixes the
+      // format whatever the session is set to. The connector passes the
+      // server's text through, so these settings still change it. Once the
+      // format is pinned, expect '2024-03-01' and '1 day 02:00:00' here.
+      const result = await postgresTest.connector.executeSQL(
+        `SET LOCAL datestyle TO 'SQL, DMY';
+         SET LOCAL intervalstyle TO 'iso_8601';
+         SELECT DATE '2024-03-01' AS d, INTERVAL '1 day 2 hours' AS span`,
+        {}
+      );
+
+      expect(result.resultSets.at(-1)!.rows).toEqual([{ d: '01/03/2024', span: 'P1DT2H' }]);
+    });
+
     it('should return comment for views via getTableComment', async () => {
       const comment = await postgresTest.connector.getTableComment!('active_users');
       expect(comment).toBe('Users aged 25 or older');
+    });
+
+    it('should list and describe materialized views as views', async () => {
+      const { connector } = postgresTest;
+      await connector.executeSQL(`
+        CREATE MATERIALIZED VIEW user_ages AS SELECT id, name, ARRAY[age] AS ages FROM users;
+        CREATE UNIQUE INDEX user_ages_id_idx ON user_ages (id);
+        COMMENT ON COLUMN user_ages.name IS 'Name at refresh time';
+      `, {});
+
+      expect(await connector.getViews()).toEqual(['active_users', 'user_ages']);
+      expect(await connector.getTables()).not.toContain('user_ages');
+
+      const column = { is_nullable: 'YES', column_default: null, description: null };
+      expect(await connector.getTableSchema('user_ages')).toEqual([
+        { ...column, column_name: 'id', data_type: 'integer' },
+        { ...column, column_name: 'name', data_type: 'character varying', description: 'Name at refresh time' },
+        { ...column, column_name: 'ages', data_type: 'integer[]' },
+      ]);
+
+      expect(await connector.getTableIndexes('user_ages')).toEqual([
+        { index_name: 'user_ages_id_idx', column_names: ['id'], is_unique: true, is_primary: false },
+      ]);
+    });
+
+    // Runs `run` with a connector signed in as `role`, created with the password 'testpass'.
+    async function withRole(role: string, run: (limited: PostgresConnector) => Promise<void>): Promise<void> {
+      const uri = new URL(postgresTest.connectionString);
+      uri.username = role;
+      uri.password = 'testpass';
+      const limited = new PostgresConnector();
+      try {
+        await limited.connect(uri.toString());
+        await run(limited);
+      } finally {
+        await limited.disconnect();
+      }
+    }
+
+    it('should leave out materialized views the user cannot read', async () => {
+      const { connector } = postgresTest;
+      await connector.executeSQL(`
+        CREATE SCHEMA reports;
+        CREATE MATERIALIZED VIEW reports.payroll AS SELECT 1 AS salary;
+        CREATE ROLE no_reports LOGIN PASSWORD 'testpass';
+        GRANT USAGE ON SCHEMA reports TO no_reports;
+      `, {});
+
+      await withRole('no_reports', async (limited) => {
+        expect(await limited.getViews('reports')).toEqual([]);
+        expect(await limited.getTableSchema('payroll', 'reports')).toEqual([]);
+      });
+      expect(await connector.getViews('reports')).toEqual(['payroll']);
+    });
+
+    it('should list a materialized view the user can read some columns of, with those columns', async () => {
+      const { connector } = postgresTest;
+      await connector.executeSQL(`
+        CREATE SCHEMA staffing;
+        CREATE TABLE staffing.teams (team_id integer DEFAULT 7 NOT NULL, salary_total integer);
+        CREATE MATERIALIZED VIEW staffing.headcount AS SELECT 1 AS team_id, 2 AS salary_total;
+        CREATE ROLE team_reader LOGIN PASSWORD 'testpass';
+        GRANT USAGE ON SCHEMA staffing TO team_reader;
+        GRANT SELECT (team_id) ON staffing.headcount, staffing.teams TO team_reader;
+      `, {});
+
+      await withRole('team_reader', async (limited) => {
+        // The role can query the granted column, so discovery has to show it
+        const read = await limited.executeSQL('SELECT team_id FROM staffing.headcount', {});
+        expect(read.resultSets[0].rows).toEqual([{ team_id: 1 }]);
+
+        expect(await limited.getViews('staffing')).toEqual(['headcount']);
+        expect(await limited.getTableSchema('teams', 'staffing')).toEqual([
+          { column_name: 'team_id', data_type: 'integer', is_nullable: 'NO', column_default: '7', description: null },
+        ]);
+        const columns = await limited.getTableSchema('headcount', 'staffing');
+        expect(columns.map((c) => c.column_name)).toEqual(['team_id']);
+      });
+
+      const columns = await connector.getTableSchema('headcount', 'staffing');
+      expect(columns.map((c) => c.column_name)).toEqual(['team_id', 'salary_total']);
     });
 
     it('should list foreign tables as tables, not views', async () => {
@@ -379,6 +544,45 @@ describe('PostgreSQL Connector Integration Tests', () => {
       // Foreign tables cannot have indexes; this must return empty rather than throw.
       const indexes = await postgresTest.connector.getTableIndexes('remote_users');
       expect(indexes).toEqual([]);
+    });
+
+    it('should list the parameters of a routine in order', async () => {
+      const { connector } = postgresTest;
+      await connector.executeSQL(`
+        CREATE FUNCTION monthly_sales(start_date date, end_date date, region text DEFAULT 'all')
+          RETURNS numeric LANGUAGE SQL AS 'SELECT 1::numeric';
+        CREATE PROCEDURE transfer(from_id integer, INOUT amount numeric)
+          LANGUAGE SQL AS 'SELECT amount';
+        CREATE FUNCTION add_unnamed(integer, integer)
+          RETURNS integer LANGUAGE SQL AS 'SELECT $1 + $2';
+        CREATE TYPE mood AS ENUM ('sad', 'happy');
+        CREATE FUNCTION moods() RETURNS mood[] LANGUAGE SQL AS 'SELECT ARRAY[]::mood[]';
+        CREATE FUNCTION by_mood(ids integer[], m mood, VARIADIC tags text[], OUT total bigint)
+          LANGUAGE SQL AS 'SELECT 1::bigint';
+      `, {});
+
+      const parameters = async (name: string) =>
+        (await connector.getStoredProcedureDetail(name)).parameter_list;
+      expect(await parameters('monthly_sales')).toBe('start_date IN date, end_date IN date, region IN text');
+      expect(await parameters('transfer')).toBe('from_id IN integer, amount INOUT numeric');
+      expect(await parameters('add_unnamed')).toBe('IN integer, IN integer');
+      expect(await parameters('by_mood')).toBe('ids IN integer[], m IN mood, tags IN text[], total OUT bigint');
+      expect(await parameters('get_user_count')).toBe('');
+      expect((await connector.getStoredProcedureDetail('moods')).return_type).toBe('mood[]');
+    });
+
+    it('should describe one overload when the role cannot use the others', async () => {
+      await postgresTest.connector.executeSQL(`
+        CREATE FUNCTION overloaded(b integer) RETURNS integer LANGUAGE SQL AS 'SELECT b';
+        CREATE FUNCTION overloaded(a text) RETURNS text LANGUAGE SQL AS 'SELECT a';
+        REVOKE EXECUTE ON FUNCTION overloaded(integer) FROM PUBLIC;
+        CREATE ROLE overload_reader LOGIN PASSWORD 'testpass';
+      `, {});
+      await withRole('overload_reader', async (connector) => {
+        const detail = await connector.getStoredProcedureDetail('overloaded');
+        expect(detail).toMatchObject({ parameter_list: 'a IN text', return_type: 'text' });
+        expect(detail.definition).toContain('overloaded(a text)');
+      });
     });
 
     it('should report connection pool state and buffer cache hit ratio via getHealthCheck', async () => {

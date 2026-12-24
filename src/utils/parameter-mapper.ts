@@ -248,33 +248,36 @@ export function validateParameters(
  */
 export function mapArgumentsToArray(
   parameters: ParameterConfig[] | undefined,
-  args: Record<string, any>
-): any[] {
-  if (!parameters || parameters.length === 0) {
-    return [];
-  }
-
-  return parameters.map((param) => {
+  args: Record<string, unknown>
+): unknown[] {
+  return (parameters ?? []).map((param) => {
     const value = args[param.name];
+    if (value !== undefined) return value;
+    if (param.default !== undefined) return param.default;
+    if (param.required === false) return null;
+    throw new Error(`Required parameter '${param.name}' is missing and has no default value.`);
+  });
+}
 
-    // Use provided value if available
-    if (value !== undefined) {
-      return value;
+/**
+ * Keep the original values for error reporting. node:sqlite binds numbers as
+ * REAL and rejects booleans on Node 22. BigInt binds both declared integers
+ * and booleans as INTEGER, leaving whole-valued floats alone.
+ */
+export function toDriverValues(
+  parameters: ParameterConfig[] | undefined,
+  values: unknown[],
+  connectorType: ConnectorType
+): unknown[] {
+  if (connectorType !== "sqlite") {
+    return values;
+  }
+  return values.map((value, i) => {
+    const type = parameters?.[i]?.type;
+    if (type === "integer" && typeof value === "number" && Number.isSafeInteger(value)) {
+      return BigInt(value);
     }
-
-    // Use default value if parameter is optional
-    if (param.default !== undefined) {
-      return param.default;
-    }
-
-    // This should be caught by Zod validation, but add a safety check
-    if (param.required !== false) {
-      throw new Error(
-        `Required parameter '${param.name}' is missing and has no default value.`
-      );
-    }
-
-    // Optional parameter with no default
-    return null;
+    if (type === "boolean" && typeof value === "boolean") return BigInt(value);
+    return value;
   });
 }

@@ -19,8 +19,7 @@ import { SafeURL, rawQueryParamValues } from "../../utils/safe-url.js";
 import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
 import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
 import { quoteIdentifier } from "../../utils/identifier-quoter.js";
-import { splitSQLStatements } from "../../utils/sql-parser.js";
-import { appendSqlComment, isTaggable } from "../../utils/sql-comment.js";
+import { appendSqlComment, prepareSqlBatch } from "../../utils/sql-comment.js";
 import { getApplicationName } from "../../utils/app-identity.js";
 import { objectRows } from "../../utils/result-columns.js";
 import { FailedToReadCertificate } from "./failed-to-read-certificate.js";
@@ -395,12 +394,23 @@ export class PostgresConnector implements Connector {
     try {
       const schemaToUse = schema || this.defaultSchema;
 
+      // information_schema leaves materialized views out, so they are read from
+      // pg_class. Like information_schema, a grant on a single column is enough
+      // to list one: has_any_column_privilege also holds for a grant on the
+      // whole relation.
       const result = await client.query(
         `
         SELECT table_name
         FROM information_schema.tables
         WHERE table_schema = $1
         AND table_type = 'VIEW'
+        UNION ALL
+        SELECT c.relname
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        WHERE n.nspname = $1
+        AND c.relkind = 'm'
+        AND has_any_column_privilege(c.oid, 'SELECT')
         ORDER BY table_name
       `,
         [schemaToUse]
@@ -438,7 +448,7 @@ export class PostgresConnector implements Connector {
         JOIN pg_class i ON i.oid = ix.indexrelid
         CROSS JOIN LATERAL unnest(ix.indkey) WITH ORDINALITY AS k(attnum, position)
         LEFT JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = k.attnum
-        WHERE t.relkind IN ('r','p')
+        WHERE t.relkind IN ('r','p','m')
           AND t.relname = $1
           AND ns.nspname = $2
         GROUP BY i.oid, i.relname, ix.indisunique, ix.indisprimary
@@ -462,35 +472,34 @@ export class PostgresConnector implements Connector {
   async getTableSchema(tableName: string, schema?: string): Promise<TableColumn[]> {
     const client = await this.acquireClient();
     try {
-      // Use the configured default schema (from search_path config, defaults to 'public')
-      const schemaToUse = schema || this.defaultSchema;
-
-      // Get table columns with comments from pg_catalog
-      // Use pg_class + pg_namespace directly (more efficient than pg_statio_all_tables)
+      // information_schema supplies defaults, nullability and column visibility,
+      // but omits materialized views. Only those get an explicit SELECT check.
       const result = await client.query(
         `
         SELECT
-          c.column_name,
-          c.data_type,
-          c.is_nullable,
-          c.column_default,
-          pgd.description
-        FROM information_schema.columns c
-        LEFT JOIN pg_catalog.pg_namespace nsp
-          ON nsp.nspname = c.table_schema
-        LEFT JOIN pg_catalog.pg_class cls
-          ON cls.relnamespace = nsp.oid
-          AND cls.relname = c.table_name
-        LEFT JOIN pg_catalog.pg_description pgd
-          ON pgd.objoid = cls.oid
-          AND pgd.objsubid = c.ordinal_position
-        WHERE c.table_schema = $1
-        AND c.table_name = $2
-        ORDER BY c.ordinal_position
+          a.attname AS column_name,
+          CASE
+            WHEN col.data_type IN ('ARRAY', 'USER-DEFINED') THEN format_type(a.atttypid, a.atttypmod)
+            ELSE COALESCE(col.data_type, format_type(a.atttypid, NULL))
+          END AS data_type,
+          COALESCE(col.is_nullable, CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END) AS is_nullable,
+          col.column_default,
+          col_description(c.oid, a.attnum) AS description
+        FROM pg_catalog.pg_class c
+        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+        JOIN pg_catalog.pg_attribute a ON a.attrelid = c.oid
+        LEFT JOIN information_schema.columns col
+          ON col.table_schema = n.nspname
+          AND col.table_name = c.relname
+          AND col.ordinal_position = a.attnum
+        WHERE n.nspname = $1 AND c.relname = $2
+          AND a.attnum > 0 AND NOT a.attisdropped
+          AND (col.column_name IS NOT NULL
+            OR (c.relkind = 'm' AND has_column_privilege(c.oid, a.attnum, 'SELECT')))
+        ORDER BY a.attnum
       `,
-        [schemaToUse, tableName]
+        [schema || this.defaultSchema, tableName]
       );
-
       return result.rows;
     } finally {
       client.release();
@@ -648,31 +657,36 @@ export class PostgresConnector implements Connector {
       // Use the configured default schema (from search_path config, defaults to 'public')
       const schemaToUse = schema || this.defaultSchema;
 
-      // Get stored procedure details from PostgreSQL
+      // Match the visible overload using PostgreSQL's own specific_name builder.
+      // proallargtypes includes OUT parameters and starts at 1. The input-only
+      // proargtypes starts at 0. format_type names arrays and user-defined types.
       const result = await client.query(
         `
         SELECT
-          routine_name as procedure_name,
-          routine_type,
-          CASE WHEN routine_type = 'PROCEDURE' THEN 'procedure' ELSE 'function' END as procedure_type,
-          external_language as language,
-          data_type as return_type,
-          routine_definition as definition,
+          r.routine_name AS procedure_name,
+          CASE WHEN r.routine_type = 'PROCEDURE' THEN 'procedure' ELSE 'function' END AS procedure_type,
+          r.external_language AS language,
+          CASE WHEN r.data_type IN ('ARRAY', 'USER-DEFINED')
+            THEN format_type(f.prorettype, NULL) ELSE r.data_type END AS return_type,
+          r.routine_definition AS definition,
+          f.oid,
           (
             SELECT string_agg(
-              parameter_name || ' ' ||
-              parameter_mode || ' ' ||
-              data_type,
-              ', '
+              concat_ws(' ', p.parameter_name, p.parameter_mode,
+                format_type(COALESCE(f.proallargtypes[p.ordinal_position],
+                                     f.proargtypes[p.ordinal_position - 1]), NULL)),
+              ', ' ORDER BY p.ordinal_position
             )
-            FROM information_schema.parameters
-            WHERE specific_schema = $1
-            AND specific_name = $2
-            AND parameter_name IS NOT NULL
-          ) as parameter_list
-        FROM information_schema.routines
-        WHERE routine_schema = $1
-        AND routine_name = $2
+            FROM information_schema.parameters p
+            WHERE p.specific_schema = r.specific_schema
+              AND p.specific_name = r.specific_name
+          ) AS parameter_list
+        FROM information_schema.routines r
+        JOIN pg_catalog.pg_proc f ON f.proname = r.routine_name
+          AND pg_catalog.nameconcatoid(f.proname, f.oid) = r.specific_name
+        WHERE r.routine_schema = $1 AND r.routine_name = $2
+        ORDER BY f.oid
+        LIMIT 1
       `,
         [schemaToUse, procedureName]
       );
@@ -683,38 +697,18 @@ export class PostgresConnector implements Connector {
 
       const procedure = result.rows[0];
 
-      // If routine_definition is NULL, try to get the procedure body with pg_get_functiondef
+      // routine_definition is NULL for a role that does not own the routine. Look
+      // the definition up by OID: by name it could be that of another overload.
       let definition = procedure.definition;
 
-      try {
-        // Get the OID for the procedure/function
-        const oidResult = await client.query(
-          `
-          SELECT p.oid, p.prosrc
-          FROM pg_proc p
-          JOIN pg_namespace n ON p.pronamespace = n.oid
-          WHERE p.proname = $1
-          AND n.nspname = $2
-        `,
-          [procedureName, schemaToUse]
-        );
-
-        if (oidResult.rows.length > 0) {
-          // If definition is still null, get the full definition
-          if (!definition) {
-            const oid = oidResult.rows[0].oid;
-            const defResult = await client.query(`SELECT pg_get_functiondef($1)`, [oid]);
-            if (defResult.rows.length > 0) {
-              definition = defResult.rows[0].pg_get_functiondef;
-            } else {
-              // Fall back to prosrc if pg_get_functiondef fails
-              definition = oidResult.rows[0].prosrc;
-            }
-          }
+      if (!definition) {
+        try {
+          const defResult = await client.query(`SELECT pg_get_functiondef($1)`, [procedure.oid]);
+          definition = defResult.rows[0]?.pg_get_functiondef;
+        } catch (err) {
+          // Ignore errors trying to get definition - it's optional
+          console.error(`Error getting procedure definition: ${err}`);
         }
-      } catch (err) {
-        // Ignore errors trying to get definition - it's optional
-        console.error(`Error getting procedure definition: ${err}`);
       }
 
       return {
@@ -767,7 +761,7 @@ export class PostgresConnector implements Connector {
     const backendPid = (client as unknown as { processID: number | null }).processID;
     let isClientDiscarded = false;
     try {
-      const statements = splitSQLStatements(sql, "postgres");
+      const { statements, sqlComment } = prepareSqlBatch(sql, "postgres", options.sqlComment);
       const isSingleStatement = statements.length === 1;
 
       // Parameters are not supported for multi-statement queries
@@ -786,18 +780,6 @@ export class PostgresConnector implements Connector {
       // setval()). Defense in depth, not a parser.
       const inTransaction = !isSingleStatement || options.readonly === true;
 
-      // A call that creates stored code goes untagged (see isTaggable). So
-      // does one with a statement that leaves a comment, string or quoted
-      // name open. A tag cannot make such a statement run here: block comments
-      // nest, so the tag's own cannot close an open one, and it holds an even
-      // number of quotes and no `"` or `$`, so whatever is open stays open.
-      // But its first quote would end an open string early, and the server
-      // would report a syntax error inside the tag rather than the string.
-      const sqlComment = isTaggable(sql, statements, "postgres") ? options.sqlComment : undefined;
-
-      // Each statement keeps its rows/rowCount as its own result set rather
-      // than being merged into one - a caller needs to tell "SELECT 1 AS a" and
-      // "SELECT 2 AS b" apart, not just see their rows concatenated.
       const resultSets: SQLResultSet[] = [];
 
       if (inTransaction) {

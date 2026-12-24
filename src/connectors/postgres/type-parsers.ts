@@ -1,4 +1,5 @@
 import pg from "pg";
+import { parseJsonColumn } from "../../utils/json-parser.js";
 
 /**
  * PostgreSQL type OIDs whose values DBHub returns as the server's verbatim
@@ -35,6 +36,22 @@ export const VERBATIM_DATE_TIME_OIDS: ReadonlySet<number> = new Set([
 
 const passthrough = (value: string): string => value;
 
+// Let pg handle array dimensions, quoting, escapes and SQL NULLs as text[].
+// Only the leaves are JSON documents.
+type TextArray = (string | null | TextArray)[];
+const TEXT_ARRAY_OID: number = 1009;
+
+function parseJsonArray(entries: TextArray): unknown[] {
+  return entries.map((entry) => {
+    if (entry === null) return null;
+    return Array.isArray(entry) ? parseJsonArray(entry) : parseJsonColumn(entry);
+  });
+}
+
+function parseJsonArrayColumn(value: string): unknown[] {
+  return parseJsonArray(pg.types.getTypeParser(TEXT_ARRAY_OID, "text")(value));
+}
+
 /**
  * Type parser configuration for the connection pool. Scoped to DBHub's pool
  * via `PoolConfig.types` rather than mutating the process-wide `pg.types`
@@ -42,10 +59,12 @@ const passthrough = (value: string): string => value;
  * default behavior.
  */
 export const postgresTypeParsers: pg.CustomTypesConfig = {
-  getTypeParser(oid: number, format?: "text" | "binary"): any {
-    if (VERBATIM_DATE_TIME_OIDS.has(oid) && (format === undefined || format === "text")) {
-      return passthrough;
+  getTypeParser(oid: number, format: "text" | "binary" = "text") {
+    if (format === "text") {
+      if (VERBATIM_DATE_TIME_OIDS.has(oid)) return passthrough;
+      if (oid === pg.types.builtins.JSON || oid === pg.types.builtins.JSONB) return parseJsonColumn;
+      if (oid === 199 || oid === 3807) return parseJsonArrayColumn; // json[], jsonb[]
     }
-    return pg.types.getTypeParser(oid, format as any);
+    return pg.types.getTypeParser(oid, format);
   },
 };

@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { OracleDbContainer, StartedOracleDbContainer } from '@testcontainers/oraclefree';
 import { OracleConnector } from '../oracle/index.js';
 import { IntegrationTestBase, type TestContainer, type DatabaseTestConfig } from './shared/integration-test-base.js';
@@ -37,6 +37,25 @@ class OracleIntegrationTest extends IntegrationTestBase<OracleTestContainer> {
       supportsComments: true,
       // A READ ONLY transaction makes the server itself reject DML.
       readonlyWriteError: /ORA-01456/,
+      valueFormat: {
+        expressions: {
+          // No date-only type: DATE carries a time of day, and is covered with
+          // TIMESTAMP in the Oracle-specific tests below.
+          date: null,
+          timestamp: "TIMESTAMP '2024-03-01 12:34:56'",
+          timestampMicros: "TIMESTAMP '2024-03-01 12:34:56.123456'",
+          instant: "TIMESTAMP '2024-03-01 12:34:56 +09:00'",
+          time: null,
+          bigInteger: '9007199254740993',
+          binary: "HEXTORAW('48656c6c6f')",
+          nullDate: 'CAST(NULL AS DATE)',
+        },
+        from: ' FROM dual',
+        knownGaps: {
+          timestampMicros: 'milliseconds only, which is all the driver keeps',
+          instant: 'an ISO 8601 instant in UTC, without the stored offset',
+        },
+      },
     };
     super(config);
   }
@@ -129,6 +148,18 @@ class OracleIntegrationTest extends IntegrationTestBase<OracleTestContainer> {
         SELECT NVL(SUM(age), 0) INTO p_total FROM users WHERE age IS NOT NULL;
       END;
     `, {});
+
+    // A READ ONLY snapshot can briefly predate the users DDL (ORA-01466).
+    // Wait for the fixture to be readable before testing read-only enforcement.
+    await vi.waitUntil(async () => {
+      try {
+        await connector.executeSQL("SELECT id FROM users WHERE email = 'john@example.com'", { readonly: true });
+        return true;
+      } catch (error) {
+        if ((error as { code?: string }).code === 'ORA-01466') return false;
+        throw error;
+      }
+    }, { timeout: 5000, interval: 100 });
   }
 }
 
@@ -309,6 +340,36 @@ describe('Oracle Connector Integration Tests', () => {
         DEC: 1.5,
         NONE: null,
       });
+    });
+
+    it('returns DATE and TIMESTAMP as stored, whatever the host timezone', async () => {
+      const sql = `SELECT DATE '2024-03-01' AS d,
+          TO_DATE('2024-03-01 12:34:56', 'YYYY-MM-DD HH24:MI:SS') AS dt,
+          TIMESTAMP '2024-03-01 12:34:56.123' AS ts,
+          TIMESTAMP '2024-03-01 12:34:56 +09:00' AS tstz,
+          CAST(NULL AS DATE) AS missing
+        FROM dual`;
+      const originalTz = process.env.TZ;
+      try {
+        for (const tz of ['Asia/Tokyo', 'UTC', 'America/Chicago']) {
+          // The driver reads the host timezone when it builds each Date.
+          process.env.TZ = tz;
+          const result = await oracleTest.connector.executeSQL(sql, {});
+          expect(result.resultSets[0].rows).toEqual([
+            {
+              D: '2024-03-01 00:00:00',
+              DT: '2024-03-01 12:34:56',
+              TS: '2024-03-01 12:34:56.123',
+              // An instant, which stays a Date
+              TSTZ: new Date('2024-03-01T03:34:56.000Z'),
+              MISSING: null,
+            },
+          ]);
+        }
+      } finally {
+        if (originalTz === undefined) delete process.env.TZ;
+        else process.env.TZ = originalTz;
+      }
     });
 
     it('keeps a q-quoted literal intact', async () => {

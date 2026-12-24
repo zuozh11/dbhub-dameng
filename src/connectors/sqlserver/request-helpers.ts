@@ -1,13 +1,12 @@
 import sql from "mssql";
 import type { DatabaseMessage } from "../interface.js";
-import { isTaggable } from "../../utils/sql-comment.js";
 import { stripCommentsAndStrings } from "../../utils/sql-parser.js";
+import { findSqlServerWord, hasBlockedCall } from "../../utils/allowed-keywords.js";
 import {
+  readOnlyRules,
   sqlServerDynamicSqlKeywords,
-  sqlServerDynamicSqlPattern,
   sqlServerPassThroughKeywords,
-  sqlServerPassThroughPattern,
-} from "../../utils/allowed-keywords.js";
+} from "../../utils/read-only-rules.js";
 
 /**
  * Request-level helpers shared by the SQL Server connector's execution paths
@@ -17,6 +16,16 @@ import {
  * transaction is rolled back.
  */
 
+/** Keep ASCII on VARCHAR for index seeks. Other text may be lost in the database code page. */
+function textType(value: string): typeof sql.VarChar | typeof sql.NVarChar {
+  return /[^\x00-\x7f]/.test(value) ? sql.NVarChar : sql.VarChar;
+}
+
+function numberType(value: number): typeof sql.Int | typeof sql.BigInt | typeof sql.Float {
+  if (!Number.isInteger(value)) return sql.Float;
+  return value >= -2147483648 && value <= 2147483647 ? sql.Int : sql.BigInt;
+}
+
 /**
  * Bind positional parameters as @p1, @p2, ... inferring the SQL Server type
  * from each JavaScript value. Shared by every execution path so they cannot
@@ -25,111 +34,78 @@ import {
  * Works for `batch` as well as `query`: node-mssql prepends the matching
  * DECLARE/SET statements when the request is a batch.
  */
-export function bindParameters(request: sql.Request, parameters?: any[]): void {
-  if (!parameters || parameters.length === 0) {
-    return;
-  }
-
-  parameters.forEach((param, index) => {
-    const paramName = `p${index + 1}`;
-    if (typeof param === 'string') {
-      request.input(paramName, sql.VarChar, param);
-    } else if (typeof param === 'number') {
-      if (Number.isInteger(param)) {
-        request.input(paramName, sql.Int, param);
-      } else {
-        request.input(paramName, sql.Float, param);
-      }
-    } else if (typeof param === 'boolean') {
-      request.input(paramName, sql.Bit, param);
-    } else if (param === null || param === undefined) {
-      request.input(paramName, sql.VarChar, param);
-    } else if (Array.isArray(param)) {
-      // For arrays, convert to JSON string
-      request.input(paramName, sql.VarChar, JSON.stringify(param));
+export function bindParameters(request: sql.Request, parameters?: unknown[]): void {
+  parameters?.forEach((value, index) => {
+    const name = `p${index + 1}`;
+    if (typeof value === "number") {
+      request.input(name, numberType(value), value);
+    } else if (typeof value === "boolean") {
+      request.input(name, sql.Bit, value);
+    } else if (value == null) {
+      request.input(name, sql.VarChar, value);
     } else {
-      // For objects, convert to JSON string
-      request.input(paramName, sql.VarChar, JSON.stringify(param));
+      const text = typeof value === "string" ? value : JSON.stringify(value);
+      request.input(name, textType(text), text);
     }
   });
 }
+
+const TRANSACTION_CONTROL: readonly string[] = ["commit", "rollback"];
 
 /**
  * Reject the constructs that escape SQL Server's read-only guards, for use by
  * both read-only execution paths.
  *
- * - Dynamic SQL (sqlServerDynamicSqlKeywords): can carry hidden COMMIT/ROLLBACK
- *   inside string literals that stripCommentsAndStrings removes
- * - Pass-through data sources (sqlServerPassThroughKeywords): execute on a
- *   remote or ad-hoc source, so a local rollback never reaches them
+ * - Dynamic SQL: can carry hidden COMMIT/ROLLBACK inside string literals that
+ *   stripCommentsAndStrings removes
+ * - Pass-through data sources: execute on a remote or ad-hoc source, so a local
+ *   rollback never reaches them
  * - COMMIT/ROLLBACK, when `transactionControl` is set: would end the wrapping
  *   transaction, letting writes persist. Only meaningful for the transaction
  *   path; the EXPLAIN path opens no transaction of its own.
+ * - NEXT VALUE FOR, on that path too: it uses up a sequence value for good
+ * - The other statements a rollback does not undo, such as USE and DBCC
  *
- * Both keyword lists are imported from the read-only classifier rather than
- * redeclared, so the classifier and these backstops cannot drift apart.
- *
- * Note the COMMIT/ROLLBACK check is SQL Server-only by design. MySQL/MariaDB
- * wrap batches in a transaction too, but there `commit`, `prepare` and
- * `execute` are absent from their allow-lists in allowedKeywords, and
- * execute-sql.ts requires every split statement to pass the classifier — so a
- * transaction-control statement can never reach their backstop.
+ * All come from readOnlyRules.sqlserver, which the classifier reads too, so the
+ * two cannot drift apart. Writes the rollback does undo are left to it.
  */
 export function assertNoReadOnlyEscapes(
   sqlText: string,
   { transactionControl = false }: { transactionControl?: boolean } = {},
 ): void {
-  const cleaned = stripCommentsAndStrings(sqlText, "sqlserver").toLowerCase();
+  const word = findSqlServerWord(
+    stripCommentsAndStrings(sqlText, "sqlserver"),
+    readOnlyRules.sqlserver.statementWords.uncontained.filter(
+      (w) => transactionControl || !TRANSACTION_CONTROL.includes(w)
+    ),
+  );
 
-  if (transactionControl && /\b(?:commit|rollback)\b/.test(cleaned)) {
+  if (word && TRANSACTION_CONTROL.includes(word)) {
     throw new Error(
       "Read-only mode: transaction control statements (COMMIT, ROLLBACK) are not allowed",
     );
   }
-  if (sqlServerDynamicSqlPattern.test(cleaned)) {
+  if (word && (sqlServerDynamicSqlKeywords as readonly string[]).includes(word)) {
     throw new Error(
       `Read-only mode: dynamic SQL execution (${sqlServerDynamicSqlKeywords
         .map((k) => k.toUpperCase())
         .join(", ")}) is not allowed`,
     );
   }
-  if (sqlServerPassThroughPattern.test(cleaned)) {
+  if (word) {
+    throw new Error(`Read-only mode: ${word.toUpperCase()} is not allowed`);
+  }
+  if (hasBlockedCall(sqlText, "sqlserver", { callsOnly: true })) {
     throw new Error(
       `Read-only mode: pass-through data sources (${sqlServerPassThroughKeywords
         .map((k) => k.toUpperCase())
         .join(", ")}) are not allowed`,
     );
   }
-}
-
-// Rules and standalone defaults are kept in sys.sql_modules like procedures:
-// the text of the batch that created them is their definition.
-const LEGACY_MODULE_DEFINITION = /^\s*create\s+(?:rule|default)\b/i;
-
-/**
- * The attribution tag to append to a call's statements (see
- * utils/sql-comment.ts), or undefined when the call must be sent exactly as it
- * would be without one. That is a call that creates a module, whose body runs
- * to the end of the batch, so a trailing comment would be stored in the
- * definition; one that leaves a comment, string or quoted name open, which
- * the server rejects and a tag must not get the chance to change; and one
- * whose statements depend on whether block comments nest (they do here, but
- * the splitter ends one at the first terminator).
- *
- * `statements` is `sql` as splitSQLStatements divides it.
- */
-export function taggableSqlComment(
-  sql: string,
-  statements: string[],
-  sqlComment: string | undefined
-): string | undefined {
-  if (!sqlComment || statements.length === 0 || !isTaggable(sql, statements, "sqlserver")) {
-    return undefined;
+  // The one statement form in the rules. Planning it uses up no value.
+  if (transactionControl && hasBlockedCall(sqlText, "sqlserver")) {
+    throw new Error("Read-only mode: NEXT VALUE FOR is not allowed");
   }
-  const definesLegacyModule = statements.some((statement) =>
-    LEGACY_MODULE_DEFINITION.test(stripCommentsAndStrings(statement, "sqlserver"))
-  );
-  return definesLegacyModule ? undefined : sqlComment;
 }
 
 /**

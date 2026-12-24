@@ -8,7 +8,7 @@ import {
   ExecuteOptions,
   ConnectorConfig,
 } from "../interface.js";
-import { MySQLFamilyConnector } from "../mysql-family-connector.js";
+import { castMySQLJson, MySQLFamilyConnector } from "../mysql-family-connector.js";
 import type { MySQLFamilyQuery } from "../mysql-family-introspection.js";
 import { readMySQLFamilySslMode, type MySQLFamilySslMode } from "../mysql-family-ssl.js";
 import { SafeURL } from "../../utils/safe-url.js";
@@ -25,6 +25,11 @@ import {
 } from "../../utils/query-timeout.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { getApplicationName } from "../../utils/app-identity.js";
+
+// MariaDB's dateStrings would also disable timezone handling for DATETIME
+// and TIMESTAMP. Only DATE should bypass conversion to a host-local midnight.
+const castColumn: mariadb.TypeCastFunction = (field, next) =>
+  field.type === "DATE" ? field.string() : castMySQLJson(field, next);
 
 /**
  * mariadb driver `ssl` option for an sslmode. With certificate verification
@@ -263,7 +268,12 @@ export class MariaDBConnector extends MySQLFamilyConnector {
             // Pass parameters if provided
             // Bounded by the client-side fallback deadline, which trails the
             // server-side max_statement_time (see query-timeout.ts).
-            const queryOptions = { sql: processedSQL, rowsAsArray: true, metaAsArray: true };
+            const queryOptions = {
+              sql: processedSQL,
+              rowsAsArray: true,
+              metaAsArray: true,
+              typeCast: castColumn,
+            };
             return withClientQueryDeadline(
               parameters && parameters.length > 0
                 ? conn.query(queryOptions, parameters)
