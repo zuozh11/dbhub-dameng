@@ -330,10 +330,83 @@ dsn = "postgres://postgres:postgres@localhost:5432/myapp"
 # database = "./data/analytics.duckdb"
 
 # ============================================================================
+# MONGODB (commands instead of SQL: 'execute_command' takes the place of 'execute_sql')
+# ============================================================================
+
+# The connection string goes to the MongoDB driver as written: mongodb:// and
+# mongodb+srv://, several hosts, replicaSet, authSource, tls and the rest.
+# sslmode and SSH tunnels do not apply. See https://dbhub.ai/docs/supported-databases#mongodb
+# [[sources]]
+# id = "orders"
+# dsn = "mongodb+srv://reader:${MONGO_PASSWORD}@cluster0.example.mongodb.net/shop"
+# query_timeout = 30      # sent as maxTimeMS with every command
+
+# A replica set, by its seed list
+# [[sources]]
+# id = "orders_rs"
+# dsn = "mongodb://reader:${MONGO_PASSWORD}@a.example.com:27017,b.example.com:27017/shop?replicaSet=rs0"
+
+# MongoDB - Individual parameters (one host; user, password and database are optional)
+# [[sources]]
+# id = "local_mongodb"
+# type = "mongodb"
+# host = "localhost"
+# port = 27017
+# database = "shop"
+
+# A read-only MongoDB tool. MongoDB has no read-only session, so also connect
+# with a user that holds only the `read` role.
+# [[tools]]
+# name = "execute_command"
+# source = "orders"
+# readonly = true
+# max_rows = 200
+#
+# [[tools]]
+# name = "search_objects"
+# source = "orders"
+
+# ============================================================================
+# REDIS (read commands only: 'execute_command' takes the place of 'execute_sql')
+# ============================================================================
+
+# redis://, or rediss:// for TLS, with an optional ACL user and the logical
+# database as the path. A standalone server, Redis 6 or later. A Redis source
+# is read-only whatever 'readonly' says. sslmode, query_timeout and SSH tunnels
+# do not apply. See https://dbhub.ai/docs/supported-databases#redis
+#
+# Redis has no read-only session, so connect with a user that can only read:
+#   ACL SETUSER inspector on >password ~* +@read -@dangerous +info +hello
+# (+select for a database other than 0, +slowlog|get +slowlog|len for the slow log)
+# [[sources]]
+# id = "cache"
+# dsn = "rediss://inspector:${REDIS_PASSWORD}@cache.example.com:6379/0"
+
+# Redis - Individual parameters (only host is required)
+# [[sources]]
+# id = "local_redis"
+# type = "redis"
+# host = "localhost"
+# port = 6379
+# database = "0"
+
+# max_rows trims HGETALL, HKEYS, HVALS, LRANGE, SMEMBERS, ZRANGE, XRANGE,
+# XREVRANGE and SLOWLOG GET. Scan replies are never trimmed.
+# [[tools]]
+# name = "execute_command"
+# source = "cache"
+# max_rows = 200
+#
+# [[tools]]
+# name = "search_objects"
+# source = "cache"
+
+# ============================================================================
 # TOOL CONFIGURATION (Optional)
 # ============================================================================
 #
-# By default, all sources get 'execute_sql' and 'search_objects' tools enabled.
+# By default, all sources get 'execute_sql' and 'search_objects' tools enabled
+# ('execute_command' and 'search_objects' on a MongoDB or Redis source).
 # Use [[tools]] entries to customize behavior per source.
 
 # [[tools]]
@@ -357,12 +430,13 @@ dsn = "postgres://postgres:postgres@localhost:5432/myapp"
 
 # 'health_check' is opt-in only, like explain_sql. It reports operational
 # metrics (connection pool state, buffer cache hit ratio) for the source.
-# Currently implemented for PostgreSQL, MySQL, MariaDB, SQL Server, and
-# Oracle; enabling it on other database types returns an "unsupported" error
+# Implemented for PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, ClickHouse
+# and MongoDB; on SQLite and DuckDB it returns an "unsupported" error
 # rather than partial data. On MySQL/MariaDB, idle-in-transaction detection
 # additionally requires the PROCESS privilege; on SQL Server, both metrics
 # require VIEW SERVER STATE (VIEW DATABASE STATE on Azure SQL Database); on
-# Oracle, both require SELECT_CATALOG_ROLE (or SELECT ANY DICTIONARY).
+# Oracle, both require SELECT_CATALOG_ROLE (or SELECT ANY DICTIONARY); on
+# MongoDB, both require the serverStatus action (the clusterMonitor role).
 # Without the right grant, the tool still returns what it can and adds a
 # `notes` entry explaining the reduced visibility instead of failing
 # outright. Always read-only, no readonly/max_rows options of its own.
@@ -517,7 +591,7 @@ dsn = "postgres://postgres:postgres@localhost:5432/myapp"
 #                      # allow-list per database: https://dbhub.ai/docs/config/read-only-mode)
 #   max_rows = 1000    # Limit result set size (works for execute_sql and custom tools)
 #   explain_sql        # Opt-in tool (name = "explain_sql"); no readonly/max_rows options - always safe
-#   health_check       # Opt-in tool (name = "health_check"); every database but SQLite, always safe
+#   health_check       # Opt-in tool (name = "health_check"); every database but SQLite and DuckDB, always safe
 #
 # Parameter Placeholders by Database:
 #   PostgreSQL:     $1, $2, $3

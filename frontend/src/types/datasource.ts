@@ -1,4 +1,4 @@
-export type DatabaseType = 'dameng' | 'postgres' | 'mysql' | 'mariadb' | 'sqlserver' | 'sqlite' | 'oracle' | 'clickhouse' | 'duckdb';
+export type DatabaseType = 'dameng' | 'postgres' | 'mysql' | 'mariadb' | 'sqlserver' | 'sqlite' | 'oracle' | 'clickhouse' | 'duckdb' | 'mongodb' | 'redis';
 
 export interface SSHTunnel {
   enabled: boolean;

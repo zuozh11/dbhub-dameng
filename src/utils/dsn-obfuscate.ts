@@ -2,6 +2,8 @@ import type { ConnectorType } from '../connectors/interface.js';
 import { SafeURL } from './safe-url.js';
 import { parseSqliteDsnPath } from './sqlite-dsn.js';
 import { duckdbDsnDatabase, obfuscateDuckdbDsn } from './duckdb-dsn.js';
+import { REDIS_DEFAULT_PORT } from './redis-dsn.js';
+import { MONGODB_DEFAULT_PORT, mongodbHostLabel, obfuscateMongodbDsn, parseMongodbDsn } from './mongodb-dsn.js';
 
 /**
  * Parsed connection information from a DSN string
@@ -49,6 +51,22 @@ export function parseConnectionInfoFromDSN(dsn: string): ParsedConnectionInfo | 
       return database ? { type, database } : { type };
     }
 
+    // MongoDB: a seed list of hosts is not a URL SafeURL can read
+    if (type === 'mongodb') {
+      const parsed = parseMongodbDsn(dsn);
+      const info: ParsedConnectionInfo = { type, host: mongodbHostLabel(parsed.hosts) };
+      if (parsed.hosts.length === 1 && parsed.hosts[0].port !== undefined) {
+        info.port = parsed.hosts[0].port;
+      }
+      if (parsed.database) {
+        info.database = parsed.database;
+      }
+      if (parsed.user) {
+        info.user = parsed.user;
+      }
+      return info;
+    }
+
     // Parse other database DSNs using SafeURL
     const url = new SafeURL(dsn);
 
@@ -62,9 +80,8 @@ export function parseConnectionInfoFromDSN(dsn: string): ParsedConnectionInfo | 
       info.port = parseInt(url.port, 10);
     }
 
-    if (url.pathname && url.pathname.length > 1) {
-      // Remove leading '/' from pathname
-      info.database = url.pathname.substring(1);
+    if (url.database) {
+      info.database = url.database;
     }
 
     if (url.username) {
@@ -149,6 +166,11 @@ export function obfuscateDSNPassword(dsn: string): string {
       return dsn.startsWith('duckdb://') ? obfuscateDuckdbDsn(dsn) : REDACTED_DSN;
     }
 
+    // MongoDB: throws on a string it cannot read, which fails closed below
+    if (type === 'mongodb') {
+      return obfuscateMongodbDsn(dsn);
+    }
+
     // Parse DSN using SafeURL
     const url = new SafeURL(dsn);
 
@@ -228,6 +250,10 @@ const protocolTypes: Readonly<Record<string, ConnectorType>> = {
   clickhouse: 'clickhouse',
   dameng: 'dameng',
   duckdb: 'duckdb',
+  mongodb: 'mongodb',
+  'mongodb+srv': 'mongodb',
+  redis: 'redis',
+  rediss: 'redis',
 };
 
 export const supportedDatabaseProtocols: readonly string[] = Object.keys(protocolTypes);
@@ -254,6 +280,8 @@ export function getDefaultPortForType(type: ConnectorType, sslmode?: string): nu
     'clickhouse': sslmode === 'require' || sslmode === 'verify-full' ? 8443 : 8123,
     'sqlite': undefined,
     'duckdb': undefined,
+    'mongodb': MONGODB_DEFAULT_PORT,
+    'redis': REDIS_DEFAULT_PORT,
   };
   return ports[type];
 }

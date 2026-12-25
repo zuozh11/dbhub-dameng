@@ -8,7 +8,7 @@ import {
   toDriverValues,
 } from "../parameter-mapper.js";
 import type { ParameterConfig } from "../../types/config.js";
-import type { ConnectorType } from "../../connectors/interface.js";
+import type { SqlConnectorType } from "../../connectors/interface.js";
 
 const idParam: ParameterConfig = { name: "id", type: "integer", description: "User ID" };
 const statusParam: ParameterConfig = { name: "status", type: "string", description: "User status" };
@@ -45,7 +45,7 @@ describe("Parameter Mapper", () => {
   });
 
   describe("validateParameterStyle", () => {
-    it.each<[string, ConnectorType]>([
+    it.each<[string, SqlConnectorType]>([
       ["SELECT * FROM users WHERE id = $1", "postgres"],
       ["SELECT * FROM users WHERE id = ?", "mysql"],
       ["SELECT * FROM users WHERE id = @p1", "sqlserver"],
@@ -53,6 +53,10 @@ describe("Parameter Mapper", () => {
       ["SELECT * FROM users WHERE id = {p1:UInt64}", "clickhouse"],
       // `?` and `:` are the conditional operator in ClickHouse, not placeholders
       ["SELECT x > 0 ? 1 : 2 FROM t", "clickhouse"],
+      // `?`, `?|` and `?&` are jsonb operators in PostgreSQL
+      ["SELECT id FROM docs WHERE data ? 'tags'", "postgres"],
+      ["SELECT id FROM docs WHERE data ?| array['a', 'b'] OR data ?& array['c']", "postgres"],
+      ["SELECT id FROM docs WHERE data @? '$.tags' AND data ? ANY (SELECT name FROM tags)", "postgres"],
       // SQL without parameters is valid for any connector: the style check
       // returns before the connector is consulted
       ["SELECT * FROM users", "postgres"],
@@ -60,8 +64,12 @@ describe("Parameter Mapper", () => {
       expect(() => validateParameterStyle(sql, connector)).not.toThrow();
     });
 
-    it.each<[string, ConnectorType, RegExp]>([
+    it.each<[string, SqlConnectorType, RegExp]>([
       ["SELECT * FROM users WHERE id = ?", "postgres", /Invalid parameter syntax for postgres/],
+      ["SELECT id FROM docs WHERE data ? 'tags' AND id = ?", "postgres", /Invalid parameter syntax for postgres/],
+      // PostgreSQL's parser reads these placeholders as part of an operator
+      ["SELECT id FROM docs WHERE data ? 'tags' AND 2 = ? + 1", "postgres", /Invalid parameter syntax for postgres/],
+      ["SELECT 1 WHERE 2=?+1", "postgres", /Invalid parameter syntax for postgres/],
       ["SELECT * FROM users WHERE id = $1", "mysql", /Invalid parameter syntax for mysql/],
       ["SELECT * FROM users WHERE id = ?", "oracle", /Expected colon style \(:1, :2, :3\)/],
     ])("should reject %j for %s", (sql, connector, message) => {

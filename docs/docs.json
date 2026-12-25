@@ -25,11 +25,13 @@
         ]
       },
       "docs/quickstart",
+      "docs/supported-databases",
       {
         "group": "MCP Tools",
         "pages": [
           "docs/tools/overview",
           "docs/tools/execute-sql",
+          "docs/tools/execute-command",
           "docs/tools/search-objects",
           "docs/tools/explain-sql",
           "docs/tools/health-check",
@@ -60,6 +62,8 @@
         "searchable": true,
         "pages": [
           "blog",
+          "blog/dbhub-2-7-0",
+          "blog/dbhub-2-6-0",
           "blog/dbhub-2-4-0",
           "blog/dbhub-2-0-0",
           "blog/modelcontextprotocol-server-postgres-alternative",

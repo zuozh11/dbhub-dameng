@@ -114,6 +114,16 @@ export interface ExecuteSqlToolConfig {
 }
 
 /**
+ * Built-in tool configuration for execute_command (MongoDB sources)
+ */
+export interface ExecuteCommandToolConfig {
+  name: "execute_command"; // Must match BUILTIN_TOOL_EXECUTE_COMMAND from builtin-tools.ts
+  source: string;
+  readonly?: boolean;
+  max_rows?: number;
+}
+
+/**
  * Built-in tool configuration for search_objects
  */
 export interface SearchObjectsToolConfig {
@@ -155,6 +165,7 @@ export interface CustomToolConfig {
  */
 export type ToolConfig =
   | ExecuteSqlToolConfig
+  | ExecuteCommandToolConfig
   | SearchObjectsToolConfig
   | ExplainSqlToolConfig
   | HealthCheckToolConfig

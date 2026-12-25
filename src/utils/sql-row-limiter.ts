@@ -1,6 +1,6 @@
 import { isPostgresSelect } from "./postgres-sql.js";
 import { blankCommentsAndStrings } from "./sql-parser.js";
-import type { ConnectorType, SQLResultSet } from "../connectors/interface.js";
+import type { SqlConnectorType, SQLResultSet } from "../connectors/interface.js";
 import { hasMutatingKeyword } from "./allowed-keywords.js";
 
 /**
@@ -27,6 +27,19 @@ interface TopLevelClause {
    */
   value: number | null;
 }
+
+/**
+ * A MySQL/MariaDB locking clause, or a parenthesis for depth tracking. It
+ * cannot start inside an identifier, but may directly follow a decimal or
+ * exponent literal (`1.0FOR UPDATE`) or a conditional comment's version.
+ */
+const MYSQL_LOCKING_CLAUSE = new RegExp(
+  String.raw`\(|\)|(?:(?<![\w$.@\u0080-\uFFFF])` +
+    String.raw`|(?<=(?<![\w$.@\u0080-\uFFFF])(?:(?:\d+\.\d*|\.\d+)(?:e[+-]?\d+)?|\d+e[+-]?\d+))` +
+    String.raw`|(?<=\/\*M?!\d{5,6}))` +
+    String.raw`(?:for\s+(?:update|share)|lock\s+in\s+share\s+mode)\b`,
+  "gi"
+);
 
 /**
  * Shared utility for applying row limits to row-returning queries using
@@ -60,7 +73,7 @@ export class SQLRowLimiter {
    * blanked the same way the read-only classifier blanks it; without it only
    * ANSI syntax is recognized.
    */
-  private static isSelectQuery(sql: string, dialect?: ConnectorType): boolean {
+  private static isSelectQuery(sql: string, dialect?: SqlConnectorType): boolean {
     if (dialect === "postgres") {
       // Text the parser cannot read (a Postgres-compatible engine's own
       // syntax, say) falls through to the keyword heuristic below.
@@ -86,11 +99,29 @@ export class SQLRowLimiter {
   }
 
   /** Tighten a literal count, wrap a non-literal count, or append a missing LIMIT. */
-  private static applyLimitToQuery(sql: string, maxRows: number, limit: TopLevelClause | null): string {
+  private static applyLimitToQuery(
+    sql: string,
+    maxRows: number,
+    limit: TopLevelClause | null,
+    dialect?: SqlConnectorType
+  ): string {
     if (limit !== null && limit.value !== null) {
       // Replace only the count, preserving any offset and nested limits.
       const effectiveLimit = Math.min(limit.value, maxRows);
       return `${sql.slice(0, limit.index)}${effectiveLimit}${sql.slice(limit.index + limit.length)}`;
+    }
+
+    // MySQL and MariaDB reject a LIMIT after the locking clause.
+    if (limit === null && (dialect === "mysql" || dialect === "mariadb")) {
+      const lock = this.findTopLevelMatch(sql, MYSQL_LOCKING_CLAUSE, "first", dialect);
+      if (lock !== null) {
+        // A server may skip a conditional comment, so close one around the
+        // lock and reopen it after the LIMIT.
+        const before = blankCommentsAndStrings(sql, dialect).slice(0, lock.index);
+        const opener = /(\/\*M?!(?:\d{5,6})?)(?:(?!\*\/)[^])*$/i.exec(before)?.[1];
+        const clause = opener ? `*/ LIMIT ${maxRows} ${opener} ` : `LIMIT ${maxRows} `;
+        return `${sql.slice(0, lock.index)}${clause}${sql.slice(lock.index)}`;
+      }
     }
 
     // Start the suffix on a new line so a trailing -- comment cannot swallow it.
@@ -131,7 +162,7 @@ export class SQLRowLimiter {
     sql: string,
     regex: RegExp,
     pick: "first" | "last",
-    dialect?: ConnectorType
+    dialect?: SqlConnectorType
   ): RegExpExecArray | null {
     let found: RegExpExecArray | null = null;
     this.scanTopLevel(blankCommentsAndStrings(sql, dialect), regex, (m) => {
@@ -146,7 +177,7 @@ export class SQLRowLimiter {
    * Find the outer row limit independently of its operand. A missing clause
    * permits appending LIMIT. FETCH and unrecognized counts need an outer cap.
    */
-  private static findTopLevelLimit(sql: string, dialect?: ConnectorType): TopLevelClause | null {
+  private static findTopLevelLimit(sql: string, dialect?: SqlConnectorType): TopLevelClause | null {
     const blanked = blankCommentsAndStrings(sql, dialect);
     // SQL identifiers can include $ and non-ASCII characters that JS \b treats as delimiters.
     // SQLite also skips a BOM at the start of a token. Match it only after
@@ -183,7 +214,7 @@ export class SQLRowLimiter {
   }
 
   /** Parse a whole integer count, skipping the offset in LIMIT offset, count. */
-  private static parseLimitCount(blanked: string, start: number, dialect?: ConnectorType): TopLevelClause {
+  private static parseLimitCount(blanked: string, start: number, dialect?: SqlConnectorType): TopLevelClause {
     // Require the count to end at a clause boundary. LIMIT 1 + 100 is an
     // expression, and LIMIT 1, :n has a parameterized count.
     const integer = String.raw`(?:-\s*)?\d+`;
@@ -476,12 +507,12 @@ export class SQLRowLimiter {
    *
    * `dialect` selects the connector's comment/string scanner (see isSelectQuery).
    */
-  static applyMaxRows(sql: string, maxRows: number | undefined, dialect?: ConnectorType): string {
+  static applyMaxRows(sql: string, maxRows: number | undefined, dialect?: SqlConnectorType): string {
     if (!maxRows || !this.isSelectQuery(sql, dialect)) {
       return sql;
     }
 
-    return this.applyLimitToQuery(sql, maxRows, this.findTopLevelLimit(sql, dialect));
+    return this.applyLimitToQuery(sql, maxRows, this.findTopLevelLimit(sql, dialect), dialect);
   }
 
   /**
@@ -557,7 +588,7 @@ export class SQLRowLimiter {
   static applyMaxRowsWithTruncationProbe(
     sql: string,
     maxRows: number | undefined,
-    dialect?: ConnectorType
+    dialect?: SqlConnectorType
   ): MaxRowsRewrite {
     if (!maxRows || !this.isSelectQuery(sql, dialect)) {
       return { sql, probeApplied: false };
@@ -566,7 +597,7 @@ export class SQLRowLimiter {
     if (limit !== null && limit.value !== null && limit.value <= maxRows) {
       return { sql, probeApplied: false };
     }
-    return { sql: this.applyLimitToQuery(sql, maxRows + 1, limit), probeApplied: true };
+    return { sql: this.applyLimitToQuery(sql, maxRows + 1, limit, dialect), probeApplied: true };
   }
 
   /**

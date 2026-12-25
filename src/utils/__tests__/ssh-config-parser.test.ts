@@ -112,6 +112,47 @@ Host dev-server
       });
     });
 
+    it('should pass over identity files that do not exist', () => {
+      // A default key is present too, and must not win over a listed one
+      mkdirSync(join(fakeHome, '.ssh'));
+      writeFileSync(join(fakeHome, '.ssh', 'id_rsa'), 'fake-default-key');
+      const sharedKeyPath = join(tempDir, 'id_shared');
+      writeFileSync(sharedKeyPath, 'fake-shared-key');
+
+      const result = parse('dev-server', `
+Host dev-server
+  HostName dev.example.com
+  User developer
+  IdentityFile ${join(tempDir, 'id_missing')}
+
+Host *
+  IdentityFile ${sharedKeyPath}
+`);
+
+      expect(result?.privateKey).toBe(realpathSync(sharedKeyPath));
+      expect(result?.privateKeyDiscovered).toBe(true);
+    });
+
+    it('should expand %h in HostName to the host alias', () => {
+      const result = parse('prod-db1', `
+Host prod-*
+  HostName %h.internal.example.com
+  User deploy
+`);
+
+      expect(result?.host).toBe('prod-db1.internal.example.com');
+    });
+
+    it('should read %% in HostName as a literal percent sign', () => {
+      const result = parse('percent', `
+Host percent
+  HostName 100%%.example.com
+  User deploy
+`);
+
+      expect(result?.host).toBe('100%.example.com');
+    });
+
     it('should handle wildcard patterns', () => {
       const result = parse('prod.example.com', `
 Host *.example.com
@@ -378,6 +419,17 @@ ProxyJump mybastion
 `);
     expect(resolveJumpHosts('mybastion', configPath)).toEqual([
       { host: 'bastion.example.com', port: 2200, username: 'ubuntu', privateKey: realpathSync(keyPath) },
+    ]);
+  });
+
+  it('expands %h in a jump alias HostName to that alias', () => {
+    writeFileSync(configPath, `
+Host bastion-*
+HostName %h.example.com
+User ubuntu
+`);
+    expect(resolveJumpHosts('bastion-eu', configPath)).toEqual([
+      { host: 'bastion-eu.example.com', port: 22, username: 'ubuntu' },
     ]);
   });
 

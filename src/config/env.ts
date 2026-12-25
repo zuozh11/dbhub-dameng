@@ -19,6 +19,7 @@ import { SafeURL } from "../utils/safe-url.js";
 import { expandHomeDir } from "../utils/home-dir.js";
 import { buildSqliteDSN, normalizeSqliteDsn, resolveSqliteFilePath } from "../utils/sqlite-dsn.js";
 import { buildDuckdbDSN, isDuckdbRemoteTarget, normalizeDuckdbDsn } from "../utils/duckdb-dsn.js";
+import { isMongodbDsn } from "../utils/mongodb-dsn.js";
 
 // Create __dirname equivalent for ES modules
 const __filename = fileURLToPath(import.meta.url);
@@ -198,9 +199,14 @@ export function buildDSNFromEnvParams(): { dsn: string; source: string } | null 
   }
 
   // Validate supported database types
-  const connectorType = protocolToConnectorType(dbType.toLowerCase());
-  if (!connectorType) {
-    throw new Error(`Unsupported DB_TYPE: ${dbType}. Supported types: ${supportedDatabaseProtocols.join(', ')}`);
+  // TLS and SRV schemes require a full DSN. Never reduce rediss to redis.
+  const type = dbType.toLowerCase();
+  const connectorType = protocolToConnectorType(type);
+  if (!connectorType || (type !== connectorType && type !== 'postgresql')) {
+    const supportedTypes = supportedDatabaseProtocols.filter(
+      (name) => name === 'postgresql' || protocolToConnectorType(name) === name
+    );
+    throw new Error(`Unsupported DB_TYPE: ${dbType}. Supported types: ${supportedTypes.join(', ')}`);
   }
 
   // SQLite is a file, not a network endpoint: DB_NAME is its path (relative to
@@ -817,17 +823,20 @@ export async function resolveSourceConfigs(): Promise<{ sources: SourceConfig[];
   // 2. Fallback to single DSN configuration (including demo mode)
   const dsnResult = resolveDSN();
   if (dsnResult) {
-    // Parse DSN to extract database type
-    let dsnUrl: SafeURL;
-    try {
-      dsnUrl = new SafeURL(dsnResult.dsn);
-    } catch (error) {
-      throw new Error(
-        `Invalid DSN format: ${obfuscateDSNPassword(dsnResult.dsn)}. Expected format: protocol://[user[:password]@]host[:port]/database`
-      );
+    // Parse DSN to extract database type. A MongoDB connection string can
+    // list several hosts, which SafeURL cannot read; its scheme is enough.
+    let protocol: string;
+    if (isMongodbDsn(dsnResult.dsn)) {
+      protocol = 'mongodb';
+    } else {
+      try {
+        protocol = new SafeURL(dsnResult.dsn).protocol.replace(':', '');
+      } catch (error) {
+        throw new Error(
+          `Invalid DSN format: ${obfuscateDSNPassword(dsnResult.dsn)}. Expected format: protocol://[user[:password]@]host[:port]/database`
+        );
+      }
     }
-
-    const protocol = dsnUrl.protocol.replace(':', '');
 
     const dbType = protocolToConnectorType(protocol);
     if (!dbType) {

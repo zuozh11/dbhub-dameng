@@ -1,5 +1,5 @@
 import { z } from "zod";
-import type { Connector } from "../connectors/interface.js";
+import { isSqlConnectorType, type Connector } from "../connectors/interface.js";
 import { quoteQualifiedIdentifier } from "../utils/identifier-quoter.js";
 import { BUILTIN_TOOL_SEARCH_OBJECTS } from "./builtin-tools.js";
 import { resolveTrackedToolName, runToolRequest, ToolError } from "../utils/tool-handler-helpers.js";
@@ -101,6 +101,11 @@ async function getTableRowCount(
       return await connector.getTableRowCount(tableName, schemaName);
     }
 
+    // A document source has no SQL to count with.
+    if (!isSqlConnectorType(connector.id)) {
+      return null;
+    }
+
     // Fallback: COUNT(*) for connectors without a statistics-based implementation
     const qualifiedTable = quoteQualifiedIdentifier(tableName, schemaName, connector.id);
     const countQuery = `SELECT COUNT(*) as count FROM ${qualifiedTable}`;
@@ -140,6 +145,18 @@ async function getTableComment(
 }
 
 /**
+ * The search functions skip a schema or table they cannot read, which suits
+ * an engine with many. Redis has one schema, and its tables and columns come
+ * from a sample: a user who may not run SCAN or HSCAN would get a successful,
+ * empty answer and take the database for empty. So a Redis failure is thrown.
+ */
+function rethrowSampleFailure(connector: Connector, error: unknown): void {
+  if (connector.id === "redis") {
+    throw error;
+  }
+}
+
+/**
  * Search for schemas
  */
 async function searchSchemas(
@@ -166,6 +183,7 @@ async function searchSchemas(
           table_count: tables.length,
         };
       } catch (error) {
+        rethrowSampleFailure(connector, error);
         return {
           name: schemaName,
           table_count: 0,
@@ -229,6 +247,7 @@ async function searchTables(
               ...(comment ? { comment } : {}),
             });
           } catch (error) {
+            rethrowSampleFailure(connector, error);
             results.push({
               name: tableName,
               schema: schemaName,
@@ -266,6 +285,7 @@ async function searchTables(
               })),
             });
           } catch (error) {
+            rethrowSampleFailure(connector, error);
             results.push({
               name: tableName,
               schema: schemaName,
@@ -277,6 +297,8 @@ async function searchTables(
     } catch (error) {
       // A failed lookup of the only DM8 schema must not look like an empty catalog.
       if (connector.id === "dameng" && schemasToSearch.length === 1) throw error;
+      rethrowSampleFailure(connector, error);
+      // Skip schemas we can't access
       continue;
     }
   }
@@ -456,11 +478,13 @@ async function searchColumns(
             }
           }
         } catch (error) {
+          rethrowSampleFailure(connector, error);
           // Skip tables we can't access
           continue;
         }
       }
     } catch (error) {
+      rethrowSampleFailure(connector, error);
       // Skip schemas we can't access
       continue;
     }
@@ -653,7 +677,9 @@ export function createSearchDatabaseObjectsToolHandler(sourceId?: string) {
         }),
       },
       async (connect) => {
-        const connector = await connect();
+        const source = await connect();
+        // One view for the whole search, where the engine's objects come from a sample
+        const connector = source.beginSearch?.() ?? source;
 
         // Tool is already registered, so it's enabled (no need to check)
 
@@ -718,6 +744,18 @@ export function createSearchDatabaseObjectsToolHandler(sourceId?: string) {
 
         const truncated = results.length > limit;
         const page = truncated ? results.slice(0, limit) : results;
+        // A document source has no declared columns: whenever fields are
+        // part of the answer, say where they come from.
+        const listsFields =
+          object_type === "column" || ((object_type === "table" || object_type === "view") && detail_level !== "names");
+        const note =
+          connector.id === "mongodb" && listsFields
+            ? "Fields are inferred from a sample of up to 100 documents per collection, so one that few documents hold may be missing."
+            : connector.id === "redis" && ["table", "column"].includes(object_type)
+              ? "Namespaces are inferred from a sample of up to 10,000 keys, and a comment says whether its count is counted or estimated. " +
+                "A namespace name is a label, not a SCAN pattern: {id} stands for exactly one segment; read the example key as it is, unless its comment says it is bytes shown as hex. " +
+                "Fields are sampled from up to 100 hashes per namespace, so one may be missing."
+              : undefined;
         return {
           object_type,
           pattern,
@@ -727,6 +765,7 @@ export function createSearchDatabaseObjectsToolHandler(sourceId?: string) {
           count: page.length,
           results: page,
           truncated,
+          ...(note ? { note } : {}),
         };
       }
     );

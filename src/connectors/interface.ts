@@ -1,18 +1,41 @@
 import type { SessionSettings } from "../utils/session-settings.js";
 
 /**
+ * The connectors that speak SQL. SQL-only tables (read-only rules, dialect
+ * scanners, the parameter mapper, the identifier quoter) are keyed by this
+ * type, so a document database cannot be handed to them by mistake.
+ */
+export const SQL_CONNECTOR_TYPES = [
+  "postgres",
+  "mysql",
+  "mariadb",
+  "sqlite",
+  "sqlserver",
+  "oracle",
+  "dameng",
+  "clickhouse",
+  "duckdb",
+] as const;
+
+export type SqlConnectorType = (typeof SQL_CONNECTOR_TYPES)[number];
+
+/** The engines that take commands instead of SQL, through execute_command. */
+export const COMMAND_CONNECTOR_TYPES = ["mongodb", "redis"] as const;
+
+export type CommandConnectorType = (typeof COMMAND_CONNECTOR_TYPES)[number];
+
+/**
  * Type definition for supported database connector types
  */
-export type ConnectorType =
-  | "dameng"
-  | "postgres"
-  | "mysql"
-  | "mariadb"
-  | "sqlite"
-  | "sqlserver"
-  | "oracle"
-  | "clickhouse"
-  | "duckdb";
+export type ConnectorType = SqlConnectorType | CommandConnectorType;
+
+export function isSqlConnectorType(type: string | undefined): type is SqlConnectorType {
+  return (SQL_CONNECTOR_TYPES as readonly string[]).includes(type as string);
+}
+
+export function isCommandConnectorType(type: string | undefined): type is CommandConnectorType {
+  return (COMMAND_CONNECTOR_TYPES as readonly string[]).includes(type as string);
+}
 
 /**
  * Database Connector Interface
@@ -266,6 +289,13 @@ export interface Connector {
   disconnect(): Promise<void>;
 
   /**
+   * A view of the connector for one search_objects call, for an engine whose
+   * introspection reads a sample (Redis): every lookup made through the view
+   * describes the same sample. Absent where the catalog is the source.
+   */
+  beginSearch?(): Connector;
+
+  /**
    * Get all schemas in the database
    * @returns Promise with array of schema names
    */
@@ -365,6 +395,43 @@ export interface Connector {
    * rather than a partial/fabricated result.
    */
   getHealthCheck?(): Promise<HealthCheckResult>;
+}
+
+/** What one database command returned (see CommandConnector). */
+export interface CommandResult {
+  /** A cursor command's documents, or a plain command's reply as a single row. */
+  rows: any[];
+  rowCount: number;
+  /** Set only when max_rows cut the result off, as on SQLResultSet. */
+  truncated?: boolean;
+}
+
+export interface ExecuteCommandOptions {
+  /** Maximum number of documents to read from a cursor command. */
+  maxRows?: number;
+  /** Database to run the command against; defaults to the one named in the DSN. */
+  database?: string;
+}
+
+/**
+ * A connector for a database that takes commands instead of SQL (MongoDB).
+ * Introspection goes through the Connector methods, so search_objects works
+ * unchanged; executeSQL throws.
+ */
+export interface CommandConnector extends Connector {
+  id: CommandConnectorType;
+
+  /**
+   * Run one database command, in the form the engine's execute_command schema
+   * takes (src/tools/command-engines.ts). For MongoDB that is the document
+   * `runCommand` takes with its values in Extended JSON; rows come back in
+   * relaxed Extended JSON. Read-only enforcement happens before this call.
+   */
+  executeCommand(command: unknown, options: ExecuteCommandOptions): Promise<CommandResult>;
+}
+
+export function isCommandConnector(connector: Connector): connector is CommandConnector {
+  return isCommandConnectorType(connector.id);
 }
 
 /**

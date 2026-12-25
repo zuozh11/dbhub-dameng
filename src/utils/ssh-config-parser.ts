@@ -29,10 +29,20 @@ const DEFAULT_SSH_KEYS = [
 /**
  * The ssh-config library types every directive as `string | string[]`: a
  * directive that may repeat (IdentityFile) comes back as a list. Take the
- * first entry, as `ssh` does for the directives read here.
+ * first entry, as `ssh` does for the directives read here. IdentityFile itself
+ * is read as a list, see parseSSHConfig.
  */
 function firstValue(value: string | string[]): string {
   return Array.isArray(value) ? value[0] : value;
+}
+
+/**
+ * Expand the tokens OpenSSH accepts in `HostName`: `%h` is the host name being
+ * looked up (the alias) and `%%` is a literal `%`. This is what makes a stanza
+ * like `Host *.prod` / `HostName %h.internal.example.com` work.
+ */
+function expandHostNameTokens(hostName: string, hostAlias: string): string {
+  return hostName.replace(/%([%h])/g, (_, token: string) => (token === '%' ? '%' : hostAlias));
 }
 
 /**
@@ -147,7 +157,7 @@ export function parseSSHConfig(
 
     // Host (required)
     if (hostConfig.HostName) {
-      sshConfig.host = firstValue(hostConfig.HostName);
+      sshConfig.host = expandHostNameTokens(firstValue(hostConfig.HostName), hostAlias);
     } else {
       // If no HostName specified, use the host alias itself
       sshConfig.host = hostAlias;
@@ -165,14 +175,12 @@ export function parseSSHConfig(
 
     // IdentityFile (private key)
     if (hostConfig.IdentityFile) {
-      // SSH config can have multiple IdentityFile entries, take the first one
-      const identityFile = firstValue(hostConfig.IdentityFile);
+      // SSH config can have multiple IdentityFile entries, in this stanza or from
+      // several matching ones. Like `ssh`, pass over the files that don't exist.
+      const identityFiles = [hostConfig.IdentityFile].flat();
 
       // Resolve symlinks (important for Windows where .ssh may be a junction)
-      const resolvedPath = resolveSymlink(identityFile);
-      if (isFile(resolvedPath)) {
-        sshConfig.privateKey = resolvedPath;
-      }
+      sshConfig.privateKey = identityFiles.map(resolveSymlink).find(isFile);
     }
 
     // If no IdentityFile specified or found, try default SSH keys

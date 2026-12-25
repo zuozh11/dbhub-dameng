@@ -1,6 +1,6 @@
 import { describe, it, expect } from "vitest";
 import { SQLRowLimiter } from "../sql-row-limiter.js";
-import type { ConnectorType } from "../../connectors/interface.js";
+import type { SqlConnectorType } from "../../connectors/interface.js";
 
 /**
  * One statement through a plain entry point and its truncation-probe twin, both
@@ -369,6 +369,46 @@ describe("SQLRowLimiter", () => {
       expect(SQLRowLimiter.applyMaxRows(sql, 100, "mysql")).toBe("SELECT * FROM `a(` LIMIT 100");
     });
 
+    it.each([
+      ["SELECT id FROM t FOR UPDATE", "SELECT id FROM t LIMIT 11 FOR UPDATE"],
+      ["SELECT id FROM t FOR SHARE SKIP LOCKED;", "SELECT id FROM t LIMIT 11 FOR SHARE SKIP LOCKED;"],
+      ["SELECT id FROM t -- note\nLOCK IN SHARE MODE", "SELECT id FROM t -- note\nLIMIT 11 LOCK IN SHARE MODE"],
+      [
+        "SELECT id FROM (SELECT id FROM t FOR UPDATE) AS s",
+        "SELECT id FROM (SELECT id FROM t FOR UPDATE) AS s\nLIMIT 11",
+      ],
+      ["SELECT 'for update' AS s FROM t", "SELECT 'for update' AS s FROM t\nLIMIT 11"],
+      // A numeric literal ends where the keyword starts, an identifier does not
+      ["SELECT id FROM t WHERE id >= 1.0FOR UPDATE", "SELECT id FROM t WHERE id >= 1.0LIMIT 11 FOR UPDATE"],
+      ["SELECT id FROM t WHERE id >= .5FOR SHARE", "SELECT id FROM t WHERE id >= .5LIMIT 11 FOR SHARE"],
+      ["SELECT id FROM t WHERE id >= 1e0FOR UPDATE", "SELECT id FROM t WHERE id >= 1e0LIMIT 11 FOR UPDATE"],
+      ["SELECT t1.0for share FROM t1", "SELECT t1.0for share FROM t1\nLIMIT 11"],
+      // The server may skip a conditional comment, so the LIMIT stays outside it
+      [
+        "SELECT id FROM t /*!80000 FOR UPDATE */",
+        "SELECT id FROM t /*!80000 */ LIMIT 11 /*!80000 FOR UPDATE */",
+      ],
+      [
+        "SELECT id FROM t /*!80000FOR UPDATE */",
+        "SELECT id FROM t /*!80000*/ LIMIT 11 /*!80000 FOR UPDATE */",
+      ],
+      [
+        "SELECT id FROM t /*M! WHERE id > 0 FOR UPDATE */",
+        "SELECT id FROM t /*M! WHERE id > 0 */ LIMIT 11 /*M! FOR UPDATE */",
+      ],
+      [
+        "SELECT /*! SQL_NO_CACHE */ id FROM t FOR UPDATE",
+        "SELECT /*! SQL_NO_CACHE */ id FROM t LIMIT 11 FOR UPDATE",
+      ],
+    ])("puts the MySQL and MariaDB LIMIT before the statement's own locking clause: %j", (sql, expected) => {
+      for (const dialect of ["mysql", "mariadb"] as const) {
+        expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 10, dialect)).toEqual({
+          sql: expected,
+          probeApplied: true,
+        });
+      }
+    });
+
     it("does not mistake a SQL Server bracket identifier for a data-modifying CTE", () => {
       const sql = "WITH x AS (SELECT [delete] FROM t) SELECT * FROM x";
       expect(SQLRowLimiter.applyMaxRowsForSQLServer(sql, 100)).toBe(
@@ -647,7 +687,7 @@ describe("SQLRowLimiter", () => {
 
   describe("top-level LIMIT and FETCH clauses", () => {
     // Keep the inner query intact when the row count cannot be tightened in place.
-    it.each<[ConnectorType | undefined, string]>([
+    it.each<[SqlConnectorType | undefined, string]>([
       [undefined, "SELECT * FROM users ORDER BY id FETCH FIRST 5 ROWS ONLY"],
       ["postgres", "SELECT * FROM users ORDER BY id FETCH FIRST 5 ROWS ONLY"],
       ["mariadb", "SELECT * FROM users ORDER BY id FETCH FIRST 5 ROWS ONLY"],
@@ -678,7 +718,7 @@ describe("SQLRowLimiter", () => {
     });
 
     // A nested clause, qualified column, parameter or alias leaves the outer query uncapped.
-    it.each<[ConnectorType | undefined, string]>([
+    it.each<[SqlConnectorType | undefined, string]>([
       [undefined, "WITH x AS (SELECT * FROM t FETCH FIRST 5 ROWS ONLY) SELECT * FROM x"],
       ["mysql", "SELECT a.id, b.id, a.limit FROM a JOIN b ON a.id = b.a_id"],
       ["postgres", "SELECT a.limit FROM a"],
@@ -707,7 +747,7 @@ describe("SQLRowLimiter", () => {
       });
     });
 
-    it.each<[ConnectorType | undefined, string]>([
+    it.each<[SqlConnectorType | undefined, string]>([
       [undefined, "SELECT * FROM users LIMIT  \n "],
       [undefined, "SELECT * FROM (SELECT * FROM t LIMIT ALL) a LIMIT "],
       ["sqlite", "SELECT 1_000. LIMIT "],

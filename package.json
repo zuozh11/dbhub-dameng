@@ -1,8 +1,8 @@
 {
   "name": "dbhub",
-  "version": "2.4.1",
+  "version": "2.7.0",
   "mcpName": "io.github.bytebase/dbhub",
-  "description": "Token-efficient database MCP server for PostgreSQL, MySQL, MariaDB, SQL Server, Oracle, ClickHouse, SQLite, DuckDB",
+  "description": "Token-efficient database MCP server for PostgreSQL, MySQL, and other SQL databases",
   "repository": {
     "type": "git",
     "url": "https://github.com/bytebase/dbhub.git"
@@ -64,6 +64,8 @@
     "clickhouse",
     "sqlite",
     "duckdb",
+    "mongodb",
+    "redis",
     "claude",
     "cursor",
     "codex",
@@ -88,8 +90,10 @@
     "@azure/identity": "^4.8.0",
     "@clickhouse/client": "^1.25.0",
     "@duckdb/node-api": "2.0.1-r.2",
+    "@redis/client": "^6.4.0",
     "dmdb": "1.0.52452",
     "mariadb": "^3.4.0",
+    "mongodb": "^7.10.1",
     "mssql": "^12.7.0",
     "mysql2": "^3.13.0",
     "oracledb": "^7.0.1",
@@ -100,6 +104,7 @@
     "@modelcontextprotocol/client": "^2.0.0",
     "@testcontainers/clickhouse": "^11.14.0",
     "@testcontainers/mariadb": "^11.0.3",
+    "@testcontainers/mongodb": "^11.14.0",
     "@testcontainers/mssqlserver": "^11.0.3",
     "@testcontainers/mysql": "^11.0.3",
     "@testcontainers/oraclefree": "^11.14.0",

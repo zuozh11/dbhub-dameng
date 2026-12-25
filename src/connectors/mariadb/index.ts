@@ -1,7 +1,7 @@
 import * as mariadb from "mariadb";
 import {
   Connector,
-  ConnectorType,
+  SqlConnectorType,
   ConnectorRegistry,
   DSNParser,
   SQLResult,
@@ -82,7 +82,7 @@ class MariadbDSNParser implements DSNParser {
       // This will handle special characters in passwords, etc.
       const url = new SafeURL(dsn);
 
-      const database = url.pathname ? url.pathname.substring(1) : ''; // Remove leading '/' if exists
+      const database = url.database;
       requireDatabaseInDSN(database, dsn, "MariaDB");
 
       const connectionConfig: mariadb.ConnectionConfig = {
@@ -164,7 +164,7 @@ class MariadbDSNParser implements DSNParser {
  * MariaDB Connector Implementation
  */
 export class MariaDBConnector extends MySQLFamilyConnector {
-  id: ConnectorType = "mariadb";
+  id: SqlConnectorType = "mariadb";
   name = "MariaDB";
   dsnParser = new MariadbDSNParser();
 
