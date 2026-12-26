@@ -9,6 +9,8 @@ import { setApplicationVersion } from '../../utils/app-identity.js';
 import type { Connector, ExecuteOptions } from '../interface.js';
 import { requestStore } from '../../requests/index.js';
 import { runToolRequest } from '../../utils/tool-handler-helpers.js';
+import { startConfig } from '../../__fixtures__/helpers.js';
+import { bindTool } from '../../tools/__tests__/helpers.js';
 
 class PostgreSQLIntegrationTest extends IntegrationTestBase<StartedPostgreSqlContainer> {
   constructor() {
@@ -179,7 +181,7 @@ describe('PostgreSQL Connector Integration Tests', () => {
   it('connects directly through ConnectorManager without an SSH tunnel', async () => {
     const manager = new ConnectorManager();
     try {
-      await manager.connectWithSources([{ id: 'test', type: 'postgres', dsn: postgresTest.connectionString }]);
+      await startConfig(manager, { sources: [{ id: 'test', type: 'postgres', dsn: postgresTest.connectionString }] });
       const result = await manager.getConnector().executeSQL('SELECT 1 AS test', {});
       expect(result.resultSets[0].rows).toEqual([{ test: 1 }]);
     } finally {
@@ -314,6 +316,23 @@ describe('PostgreSQL Connector Integration Tests', () => {
         rows: [{ name: 'Multi User 1' }],
         truncated: true,
       });
+    });
+
+    it('should run an EXPLAIN that is followed by a comment as one statement', async () => {
+      const result = await postgresTest.connector.executeSQL('EXPLAIN SELECT 1; -- note', {});
+
+      expect(result.resultSets).toHaveLength(1);
+      expect(result.resultSets[0].rows[0]).toHaveProperty('QUERY PLAN');
+    });
+
+    // A LIMIT appended after the parentheses is "multiple LIMIT clauses not allowed".
+    it.each([
+      '(SELECT n FROM generate_series(1, 5) AS g(n) LIMIT 10) ORDER BY 1 DESC',
+      'WITH g(n) AS (SELECT generate_series(1, 5)) (SELECT n FROM g ORDER BY n DESC LIMIT 10)',
+    ])('should cap a query whose parentheses hold a LIMIT of their own: %s', async (sql) => {
+      const result = await postgresTest.connector.executeSQL(sql, { maxRows: 2 });
+
+      expect(result.resultSets[0]).toMatchObject({ sql, rows: [{ n: 5 }, { n: 4 }], truncated: true });
     });
 
     it('should roll the whole batch back when one of its statements fails', async () => {
@@ -774,7 +793,7 @@ describe('PostgreSQL Connector Integration Tests', () => {
             (error: Error) => error.message
           );
           const response = await runToolRequest(
-            { sourceId: undefined, toolName: 'execute_sql', sql, extra: undefined },
+            { binding: bindTool(postgresTest.connector, { name: 'execute_sql', source: 'default' }), sql, extra: undefined },
             (_connect, _sourceId, attribution) => postgresTest.connector.executeSQL(sql, { ...attribution })
           );
 

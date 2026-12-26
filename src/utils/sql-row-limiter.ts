@@ -1,5 +1,5 @@
 import { isPostgresSelect } from "./postgres-sql.js";
-import { blankCommentsAndStrings } from "./sql-parser.js";
+import { blankCommentsAndStrings, quotedRanges } from "./sql-parser.js";
 import type { SqlConnectorType, SQLResultSet } from "../connectors/interface.js";
 import { hasMutatingKeyword } from "./allowed-keywords.js";
 
@@ -11,6 +11,10 @@ import { hasMutatingKeyword } from "./allowed-keywords.js";
  * provably had more rows than the cap allows. The caller must pass the
  * executed result through `SQLRowLimiter.flagTruncation()` to drop the probe
  * row and mark the result set as truncated.
+ *
+ * It is also true for a `SELECT ... INTO` on MySQL, MariaDB and SQLite.
+ * That SQL is left as written, but it can still return rows (see
+ * applyMaxRowsWithTruncationProbe), and `flagTruncation()` then caps those.
  */
 export interface MaxRowsRewrite {
   sql: string;
@@ -74,21 +78,60 @@ export class SQLRowLimiter {
    * ANSI syntax is recognized.
    */
   private static isSelectQuery(sql: string, dialect?: SqlConnectorType): boolean {
+    return this.classifySelect(sql, dialect) === "rows";
+  }
+
+  /**
+   * "rows" for a query isSelectQuery accepts, "into" for one that would be
+   * accepted if it had no INTO of its own (see hasSelectInto), null otherwise.
+   */
+  private static classifySelect(sql: string, dialect?: SqlConnectorType): "rows" | "into" | null {
     if (dialect === "postgres") {
       // Text the parser cannot read (a Postgres-compatible engine's own
       // syntax, say) falls through to the keyword heuristic below.
       const parsedAsSelect = isPostgresSelect(sql);
-      if (parsedAsSelect !== null) return parsedAsSelect;
+      if (parsedAsSelect !== null) return parsedAsSelect ? "rows" : null;
     }
     const blankedSQL = blankCommentsAndStrings(sql, dialect).trim().toLowerCase();
     // Leading parentheses are skipped: `(SELECT ...) UNION (SELECT ...)` is a
     // row-returning statement whose first token is `(`. So is a leading
     // statement separator: T-SQL convention prefixes a CTE as `;WITH`.
     const firstKeyword = /^[(;\s]*([a-z_]+)/.exec(blankedSQL)?.[1] ?? "";
-    if (firstKeyword === "select") {
-      return true;
+    const isSelect =
+      firstKeyword === "select" || (firstKeyword === "with" && !hasMutatingKeyword(blankedSQL, dialect));
+    if (!isSelect) {
+      return null;
     }
-    return firstKeyword === "with" && !hasMutatingKeyword(blankedSQL, dialect);
+    return this.hasSelectInto(sql, dialect) ? "into" : "rows";
+  }
+
+  /**
+   * Whether the statement has an INTO of its own: `SELECT ... INTO` writes its
+   * rows to a table, file or variable and returns none, so a cap would only cut
+   * what it writes. On SQL Server the INTO of an `INSERT INTO` or `MERGE INTO` is
+   * not one: T-SQL lets those follow a SELECT without a semicolon. Digits before
+   * INTO are a number (`1.0INTO`) unless they end a name (`col1into`).
+   *
+   * After a dot, INTO is a column (`t. into`), unless the dot ends a number
+   * (`1. INTO`) or a quoted name follows it (``t.`id` INTO``). Blanking would
+   * hide that name, so its opening quote is kept.
+   */
+  private static hasSelectInto(sql: string, dialect?: SqlConnectorType): boolean {
+    const into =
+      /\(|\)|(?<![a-z_$@#:\u0080-\uFFFF]\d*|(?<!(?<![\w$@#\u0080-\uFFFF])\d+)\.\s*)into(?![\w$\u0080-\uFFFF])/gi;
+    const chars = blankCommentsAndStrings(sql, dialect).split("");
+    for (const { start } of quotedRanges(sql, dialect)) {
+      chars[start] = '"';
+    }
+    const blanked = chars.join("");
+    const insertOrMerge = /(?<![\w$@#.\u0080-\uFFFF])(?:insert|merge)\s+$/i;
+    let found = false;
+    this.scanTopLevel(blanked, into, (match) => {
+      if (dialect !== "sqlserver" || !insertOrMerge.test(blanked.slice(0, match.index))) {
+        found = true;
+      }
+    });
+    return found;
   }
 
   /**
@@ -126,9 +169,24 @@ export class SQLRowLimiter {
 
     // Start the suffix on a new line so a trailing -- comment cannot swallow it.
     const { sql: body, semicolon } = trimSemicolon(sql);
-    return limit === null
-      ? `${body}\nLIMIT ${maxRows}${semicolon}`
+    const appended = `${body}\nLIMIT ${maxRows}${semicolon}`;
+    return limit === null &&
+      !(dialect === "sqlite" && this.endsInValues(sql)) &&
+      !(dialect === "postgres" && this.postgresRejectsAppendedLimit(sql, appended))
+      ? appended
       : `SELECT * FROM (${body}\n) AS subq LIMIT ${maxRows}${semicolon}`;
+  }
+
+  /**
+   * PostgreSQL reads a LIMIT after a parenthesized query as that query's own,
+   * and rejects it when the query already has one ("multiple LIMIT clauses not
+   * allowed"): `(SELECT ... LIMIT 5) ORDER BY 1`, `WITH x AS (...) (SELECT ...
+   * LIMIT 5)`. True when the parser reads the statement but not the statement
+   * with the LIMIT appended. Text it cannot read either way keeps the append.
+   */
+  private static postgresRejectsAppendedLimit(sql: string, appended: string): boolean {
+    // Only an existing LIMIT or FETCH can clash, so most statements skip the parse.
+    return /limit|fetch/i.test(sql) && isPostgresSelect(appended) === null && isPostgresSelect(sql) === true;
   }
 
   /**
@@ -178,7 +236,7 @@ export class SQLRowLimiter {
    * permits appending LIMIT. FETCH and unrecognized counts need an outer cap.
    */
   private static findTopLevelLimit(sql: string, dialect?: SqlConnectorType): TopLevelClause | null {
-    const blanked = blankCommentsAndStrings(sql, dialect);
+    const blanked = this.blankEnclosingParens(blankCommentsAndStrings(sql, dialect));
     // SQL identifiers can include $ and non-ASCII characters that JS \b treats as delimiters.
     // SQLite also skips a BOM at the start of a token. Match it only after
     // the identifier boundary so x\uFEFFlimit stays a single identifier.
@@ -211,6 +269,35 @@ export class SQLRowLimiter {
         : { index: end, length: 0, value: null };
     });
     return limit;
+  }
+
+  /**
+   * Blank the parentheses around a whole statement, so that a LIMIT inside
+   * them counts as the statement's own. PostgreSQL rejects a second LIMIT
+   * after them. The length is preserved.
+   */
+  private static blankEnclosingParens(blankedSQL: string): string {
+    let result = blankedSQL;
+    for (;;) {
+      const open = result.search(/\S/);
+      if (result[open] !== "(") return result;
+      const close = this.findClosingParen(result, open);
+      if (close === -1 || /[^\s;]/.test(result.slice(close + 1))) return result;
+      result = `${result.slice(0, open)} ${result.slice(open + 1, close)} ${result.slice(close + 1)}`;
+    }
+  }
+
+  /** Whether the statement's last SELECT or VALUES is a VALUES clause, which SQLite allows no LIMIT after. */
+  private static endsInValues(sql: string): boolean {
+    // `$`, `:` and `@` are part of a name or a parameter (x$values, :values), where JS \b sees a boundary.
+    // A BOM is skipped only after that boundary, as in findTopLevelLimit.
+    const last = this.findTopLevelMatch(
+      sql,
+      /\(|\)|(?<![\w$:@\u0080-\uFFFF])\uFEFF*(select|values)(?![\w$\u0080-\uFFFF])/gi,
+      "last",
+      "sqlite"
+    );
+    return last?.[1]?.toLowerCase() === "values";
   }
 
   /** Parse a whole integer count, skipping the offset in LIMIT offset, count. */
@@ -519,10 +606,21 @@ export class SQLRowLimiter {
    * Apply maxRows limit to a row-returning query using SQL Server TOP syntax
    */
   static applyMaxRowsForSQLServer(sql: string, maxRows: number | undefined): string {
-    if (!maxRows || !this.isSelectQuery(sql, "sqlserver")) {
+    if (!maxRows || !this.isSelectQuery(sql, "sqlserver") || this.hasSqlServerForJsonOrXml(sql)) {
       return sql;
     }
     return this.applyTopToQuery(sql, maxRows);
+  }
+
+  /**
+   * A statement-level `FOR JSON` / `FOR XML` clause. It folds every row into
+   * one JSON or XML document, so a TOP would cut rows out of that document
+   * without the single row that comes back ever showing it. Such a statement
+   * is left as written. A FOR XML inside a subquery (the `STUFF(... FOR XML
+   * PATH(''))` idiom) does not count.
+   */
+  private static hasSqlServerForJsonOrXml(sql: string): boolean {
+    return this.findTopLevelMatch(sql, /\(|\)|\bfor\s+(?:json|xml)\b/gi, "first", "sqlserver") !== null;
   }
 
   /**
@@ -584,14 +682,19 @@ export class SQLRowLimiter {
    * SELECT, or the query's own literal LIMIT is already within the cap (the
    * user asked for fewer rows than the cap — that is their limit, not
    * truncation).
+   *
+   * A `SELECT ... INTO` is left as written, since a cap would cut what it
+   * writes. `probeApplied` is still true, because the server may skip the INTO
+   * and return the rows: `/*!80000 INTO @v *\/` is a comment to MariaDB 11.
    */
   static applyMaxRowsWithTruncationProbe(
     sql: string,
     maxRows: number | undefined,
     dialect?: SqlConnectorType
   ): MaxRowsRewrite {
-    if (!maxRows || !this.isSelectQuery(sql, dialect)) {
-      return { sql, probeApplied: false };
+    const kind = maxRows ? this.classifySelect(sql, dialect) : null;
+    if (!maxRows || kind !== "rows") {
+      return { sql, probeApplied: kind === "into" };
     }
     const limit = this.findTopLevelLimit(sql, dialect);
     if (limit !== null && limit.value !== null && limit.value <= maxRows) {
@@ -610,7 +713,7 @@ export class SQLRowLimiter {
     sql: string,
     maxRows: number | undefined
   ): MaxRowsRewrite {
-    if (!maxRows || !this.isSelectQuery(sql, "sqlserver")) {
+    if (!maxRows || !this.isSelectQuery(sql, "sqlserver") || this.hasSqlServerForJsonOrXml(sql)) {
       return { sql, probeApplied: false };
     }
     // The statement's own literal cap: the FETCH count of a top-level OFFSET

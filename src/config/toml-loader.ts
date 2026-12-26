@@ -10,7 +10,7 @@ import {
   supportedDatabaseProtocols,
   type ParsedConnectionInfo,
 } from "../utils/dsn-obfuscate.js";
-import { SafeURL } from "../utils/safe-url.js";
+import { SafeURL, bracketIPv6 } from "../utils/safe-url.js";
 import { expandHomeDir } from "../utils/home-dir.js";
 import { parseHostKeyFingerprints } from "../utils/ssh-host-key.js";
 import {
@@ -49,14 +49,20 @@ import { buildRedisDSN, isRedisDsn, parseRedisDsn } from "../utils/redis-dsn.js"
  * Load and parse TOML configuration file
  * Returns the parsed sources array, tools array, and the source of the config file
  */
-export function loadTomlConfig(): { sources: SourceConfig[]; tools?: TomlConfig['tools']; source: string } | null {
+export function loadTomlConfig(): {
+  sources: SourceConfig[];
+  tools?: TomlConfig['tools'];
+  source: string;
+  configPath: string;
+} | null {
   const configPath = resolveTomlConfigPath();
   if (!configPath) {
     return null;
   }
 
   try {
-    const fileContent = fs.readFileSync(configPath, "utf-8");
+    // Some Windows tools write a BOM, which the TOML parser rejects
+    const fileContent = fs.readFileSync(configPath, "utf-8").replace(/^\uFEFF/, "");
     const rawToml = toml.parse(fileContent) as unknown as TomlConfig;
 
     // An unresolved placeholder would reach the driver verbatim (e.g. as the
@@ -114,6 +120,7 @@ export function loadTomlConfig(): { sources: SourceConfig[]; tools?: TomlConfig[
       sources,
       tools: parsedToml.tools,
       source: path.basename(configPath),
+      configPath,
     };
   } catch (error) {
     if (error instanceof Error) {
@@ -1748,7 +1755,7 @@ export function buildDSNFromSource(source: SourceConfig): string {
   const encodedDatabase = encodeURIComponent(source.database);
 
   // Build base DSN
-  let dsn = `${source.type}://${encodedUser}:${encodedPassword}@${source.host}:${port}/${encodedDatabase}`;
+  let dsn = `${source.type}://${encodedUser}:${encodedPassword}@${bracketIPv6(source.host)}:${port}/${encodedDatabase}`;
 
   const queryParams = dualHomeQueryParams(source).map(({ param }) => param);
 

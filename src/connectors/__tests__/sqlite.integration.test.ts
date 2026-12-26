@@ -7,6 +7,7 @@ import {
   type DatabaseTestConfig,
 } from "./shared/integration-test-base.js";
 import type { Connector } from "../interface.js";
+import { startConfig } from "../../__fixtures__/helpers.js";
 import fs from "fs";
 import path from "path";
 import os from "os";
@@ -939,6 +940,17 @@ describe("SQLite Connector Integration Tests", () => {
     });
 
     it.each([
+      'SELECT 1 AS n UNION VALUES (2), (3)',
+      'WITH x AS (SELECT 1) VALUES (1), (2), (3)',
+      // SQLite skips a BOM in front of a token
+      'SELECT 1 AS n UNION ALL \uFEFFVALUES (2), (3)',
+    ])('should apply maxRows to a query that ends in VALUES: %s', async (sql) => {
+      const { resultSets } = await sqliteTest.connector.executeSQL(sql, { maxRows: 2 });
+      expect(resultSets[0].rows.map((row) => Object.values(row).map(Number))).toEqual([[1], [2]]);
+      expect(resultSets[0].truncated).toBe(true);
+    });
+
+    it.each([
       'SELECT 1 AS n, 2 AS n LIMIT -1',
       'SELECT 1 AS limit$1, 2 AS n, 3 AS n',
     ])('should keep repeated column names with maxRows for %s', async (sql) => {
@@ -1070,9 +1082,9 @@ describe("SQLite Connector Integration Tests", () => {
 
         try {
           await expect(
-            manager.connectWithSources([
-              { id: "shop", type: "sqlite", dsn: `sqlite://${dbPath}`, tools_read_only: true },
-            ])
+            startConfig(manager, {
+              sources: [{ id: "shop", type: "sqlite", dsn: `sqlite://${dbPath}`, tools_read_only: true }],
+            })
           ).rejects.toThrow("the file does not exist");
           expect(fs.existsSync(dbPath)).toBe(false);
         } finally {

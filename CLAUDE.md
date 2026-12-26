@@ -27,6 +27,11 @@ The codebase follows a modular architecture centered around the MCP protocol:
 
 ```
 src/
+├── config/              # Reading configuration, and the configuration being served
+│   ├── toml-loader.ts   # TOML parsing and validation
+│   ├── prepare.ts       # A file → one complete Config, checked, with nothing connected
+│   ├── live.ts          # The one Config being served (sources with their connections, tools)
+│   └── reload.ts        # Reload: prepare the file, then publish it
 ├── connectors/          # Database-specific implementations
 │   ├── postgres/        # PostgreSQL connector
 │   ├── mysql/           # MySQL connector
@@ -61,21 +66,29 @@ src/
 
 Key architectural patterns:
 - **Connector Registry**: Dynamic registration system for database connectors
-- **Connector Manager**: Manages database connections (single or multiple)
-  - Supports multi-database configuration via TOML
-  - Maintains `Map<id, Connector>` for named connections
-  - `getConnector(sourceId?)` returns connector by ID or default (first)
-  - `getCurrentConnector(sourceId?)` static method for tool handlers
-  - Backward compatible with single-connection mode
-  - Location: `src/connectors/manager.ts`
+- **Live configuration**: Everything being served is one `Config` (`src/config/live.ts`), read through `getLiveConfig()`
+  - `sources`: a `Map<id, Source>` in file order (the first is the default); a `Source` is a source's settings plus its connection, tunnel and connect in progress
+  - `tools`: the `ToolRegistry`, which also holds the tool definitions built for this configuration
+  - `prepareConfig(file, live?)` (`src/config/prepare.ts`) builds one from a file without connecting to anything, and registers every tool on a throwaway server, so a file that could not be served is rejected before anything changes. Startup and reload both go prepare → publish
+  - Unchanged means the same object: preparing against the live configuration reuses the `Source` and tool objects whose settings are equal, and everything after tells changed from unchanged by identity
+- **Connector Manager**: Opens and closes the connections of the live sources (`src/connectors/manager.ts`)
+  - `start(config)` publishes the first configuration and connects its sources that are not `lazy`; a failure stops startup
+  - `publishConfig(next)` makes a reloaded configuration live in one synchronous step that cannot fail: removed and changed sources lose their connections (closed in the background), new ones connect in the background. A source that cannot connect is logged and retried by its next call; there is no rollback
+  - Closes and connects of one source id run in order on a per-id promise chain, each waiting at most 30 s for the one before. A queued connect whose source was replaced never starts, and one that finishes on a replaced source closes what it opened
+  - Every connection is opened by `connectSource`, whatever asked for it (startup, a reload, a tool call on a source without one, an IAM token refresh), and that is where a failure is logged: one line, `Source 'x' failed to connect: <driver's message>`, the same for every engine. Connectors must not log a failed connect themselves, and nothing passes the error object to `console.error` (Node prints its stack and every driver field; use `errorLine` from `src/utils/error-text.ts`). A tool call answers with a classified error that leaves the driver's text out, so this line is the only record of it. A caller adds one line only for what is its own: `Startup: ... will not start`, `Config reload: 'x' will retry on its next call.`
+  - A failed startup connect is fully logged by `start()`, so `server.ts` exits without printing it again. Every other startup failure prints `Fatal error: <message>` through `fatalErrorText`, which keeps the stack only for a `TypeError`/`ReferenceError`/`RangeError`
+  - `getConnector(sourceId?)` returns connector by ID or default (first). Tool handlers do not look sources up by id: they connect the `Source` they are bound to
+  - Reload behavior for users: `docs/docs/config/hot-reload.mdx`; design: `docs/plans/2026-12-25-config-reload-design.md`; tests: `src/config/__tests__/reload.test.ts`
 - **Transport Abstraction**: Support for both stdio (desktop tools) and HTTP (network clients)
   - HTTP transport endpoint: `/mcp` (aligns with official MCP SDK standard)
   - Implemented in `src/server.ts` using `createMcpHandler` (MCP SDK v2), which serves both protocol eras from one factory: the stateless 2026-07-28 revision natively, and 2025-era clients via the default `legacy: 'stateless'` fallback (fresh server per request, spec-standard SSE-framed responses; GET/DELETE on the legacy path return 405)
   - stdio uses `serveStdio` from `@modelcontextprotocol/server/stdio` (era pinned per connection)
+  - A stdio server lives as long as its connection, so `server.ts` sets a publish hook (`setPublishHook`) that removes its registered tools and registers the live definitions on every reload. `debouncedNotificationMethods` folds the notices that sends into one `notifications/tools/list_changed`. HTTP builds a server per request and needs no hook. Tests in `src/__tests__/stdio-reload.integration.test.ts`, on the `spawn-stdio-server.ts` harness (both protocol eras)
   - 2026-07-28 clients get cache hints on `tools/list` (`cacheHints` in `ServerOptions`: 5-minute TTL, `private` scope) and send `Mcp-Method`/`Mcp-Name` headers usable for gateway routing/rate-limiting
   - Tests in `src/__tests__/json-rpc-integration.test.ts`
 - **Tool Handlers**: Clean separation of MCP protocol concerns
   - Every handler (built-in and custom) runs inside `runToolRequest` (`src/utils/tool-handler-helpers.ts`): it connects lazily, shapes the success/error envelope, classifies connection failures and records the request trace. A handler body returns its data and throws `ToolError(message, code)` for failures it diagnoses itself.
+  - A handler is bound to the `Source` and the tool settings object of the configuration it was built for (`ToolBinding`), and reads `readonly`/`max_rows` from that object. `runToolRequest` refuses a call with `CONFIG_CHANGED` when either is no longer the live one, checked before the body runs and again in the step that hands it the connector: a call runs under the tool it was sent to, or not at all.
   - Query attribution: `runToolRequest` builds the attribution (`toolName`, `sqlComment`) that handlers spread into `ExecuteOptions`; connectors apply it at the driver call — a trailing comment (PostgreSQL, MySQL, MariaDB, SQL Server), the `log_comment` setting (ClickHouse) or the session action (Oracle). Always on, no option. See `docs/docs/config/query-attribution.mdx`.
   - A built-in tool is described in two tables keyed by tool name — metadata in `BUILTIN_TOOL_METADATA` (`src/utils/tool-metadata.ts`, shared by registration and the API tool list) and schema + handler in `BUILTIN_TOOL_HANDLERS` (`src/tools/index.ts`). Adding one means an entry in each plus the name in `src/tools/builtin-tools.ts` (whose `defaultBuiltinTools` picks a source's default pair by its type); `builtin-tool-table.integration.test.ts` checks they agree.
   - Multi-database routing is by tool name, not by parameter: one tool instance is registered per source, named `execute_sql_{source_id}` / `search_objects_{source_id}` (single-source configs keep the bare `execute_sql` / `search_objects` names). See `src/tools/index.ts` and `src/utils/tool-metadata.ts`. `source_id` appears in tool *output* metadata only.
@@ -135,6 +148,7 @@ DBHub supports three configuration methods:
   - Custom tools: Define reusable, parameterized SQL operations
   - Path expansion for `~/` in file paths
   - Automatic password redaction in logs
+  - Hot reload: the file is watched (`src/utils/config-watcher.ts`, which only watches and debounces) and a change is all or nothing; see Live configuration above. `server.ts` starts the watcher only when startup loaded its sources from the file (`configPath` from `resolveSourceConfigs`): `--demo` wins over `--config`, and a demo server must not move to the file's databases
   - First source is the default database
 - Usage in MCP tools: each source gets its own tool, suffixed with the normalized source id (e.g. `execute_sql_prod_pg(sql)`, `search_objects_staging_mysql(...)`)
 - See `dbhub.toml.example` for complete configuration reference
@@ -195,6 +209,7 @@ outside TOML and follow the same order:
   - `src/connectors/mysql-family-connector.ts`: base class for MySQL and MariaDB (introspection, health check, and `executeStatements`, the split → row-cap → run → per-statement result-set flow). Only what differs by driver stays in the subclasses: pool setup, how a query is issued and timed out, and how a timed-out connection is discarded. The sibling `mysql-family-*.ts` files hold the shared catalog queries, health check and `sslmode` handling.
   - `src/connectors/sqlserver/request-helpers.ts`: parameter binding, read-only escape checks, `collectInfoMessages`, and `runRolledBack` — the always-rolled-back transaction every SQL Server read-only path (execute and `EXPLAIN ANALYZE`) goes through.
   - `src/connectors/introspection-utils.ts`: `groupIndexColumns`, for catalogs that list an index one column per row.
+  - `src/utils/sql-parser.ts`: `dropCommentOnlyStatements`, applied to a split before it is counted or run, so a comment after the last `;` is not taken for a statement.
   - `src/utils/home-dir.ts`: `expandHomeDir`, the one `~/` expansion for every path option (SQLite database paths have their own rules in `sqlite-dsn.ts`).
   - `src/utils/safe-url.ts`: `SafeURL`, plus `rawQueryParamValues` for a parameter (like `sslmode`) whose empty value must be rejected rather than treated as absent.
 - DuckDB (`src/connectors/duckdb/index.ts`) embeds the engine and holds one connection per source, so calls are serialized, and no call may leave a transaction open (it is rolled back and the call fails). It speaks no protocol itself: a remote target is `ATTACH`ed by the DuckDB extension that owns its scheme, after the `init_script` (where its secrets are created). Read-only calls run in `BEGIN TRANSACTION READ ONLY` and are checked against the statement type DuckDB's parser reports; a source whose tools are all read-only (`tools_read_only` → `ConnectorConfig.readonly`, `:memory:` included — a reload ignores the marker there so data survives) is opened/attached `READ_ONLY` with `lock_configuration`, and ones reaching no remote database also get `enable_external_access = false` (irreversible per instance). `max_rows` is applied by reading the streamed result, not by `sql-row-limiter.ts`. `hasDuckdbFileReference` in `allowed-keywords.ts` catches replacement scans (`FROM 'file.csv'`, `SUMMARIZE 'x.csv'`) and file-reading functions by pattern, quoted names included. The MCPB bundle leaves the driver out (platform-native binary; `PLATFORM_NATIVE_PACKAGES` in `scripts/build-mcpb.mjs`); SSH tunnels are rejected.

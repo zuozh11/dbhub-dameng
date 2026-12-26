@@ -28,8 +28,11 @@ import type {
   DuckDBConnection,
   DuckDBInstance,
   DuckDBPreparedStatement,
+  DuckDBResultReader,
   DuckDBType,
   DuckDBValue,
+  DuckDBValueConverter,
+  Json,
 } from "@duckdb/node-api";
 import {
   Connector,
@@ -45,7 +48,7 @@ import {
   ConnectorConfig,
 } from "../interface.js";
 import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
-import { quotedRanges, splitSQLStatements, stripCommentsAndStrings } from "../../utils/sql-parser.js";
+import { dropCommentOnlyStatements, quotedRanges, splitSQLStatements } from "../../utils/sql-parser.js";
 import { objectRows } from "../../utils/result-columns.js";
 import {
   DUCKDB_DSN_PREFIX,
@@ -124,6 +127,19 @@ function toDuckDBValue(duckdb: DuckDBModule, value: unknown): DuckDBValue {
   return Array.isArray(value)
     ? duckdb.listValue(value.map((item) => toDuckDBValue(duckdb, item)))
     : (value as DuckDBValue);
+}
+
+/**
+ * The rows `reader` has read, as the driver's JSON values except for a BLOB,
+ * nested ones included: the driver renders its bytes as text, so they are kept
+ * for the response serializer to write as hex, as on every other engine.
+ */
+function readRows(duckdb: DuckDBModule, reader: DuckDBResultReader): unknown[][] {
+  const convert: DuckDBValueConverter<unknown> = (value, type, converter) =>
+    value instanceof duckdb.DuckDBBlobValue
+      ? value.bytes
+      : duckdb.JsonDuckDBValueConverter(value, type, converter as DuckDBValueConverter<Json>);
+  return reader.convertRows(convert);
 }
 
 /**
@@ -523,14 +539,7 @@ export class DuckDBConnector implements Connector {
     this.externalAccessDisabled = false;
   }
 
-  /** The schema an unqualified name resolves to (DuckDB's current schema, normally `main`). */
-  async getDefaultSchema(): Promise<string | null> {
-    return this.serialize(async () => {
-      const rows = await this.query("SELECT current_schema() AS schema");
-      return (rows[0]?.schema as string | undefined) ?? null;
-    });
-  }
-
+  /** `schema`, or the one an unqualified name resolves to (DuckDB's current schema, normally `main`). */
   private async resolveSchema(schema?: string): Promise<string> {
     if (schema) {
       return schema;
@@ -774,11 +783,7 @@ export class DuckDBConnector implements Connector {
     const connection = this.requireConnection();
     const duckdb = this.duckdb!;
 
-    const allStatements = splitSQLStatements(sql, "duckdb");
-    const withSql = allStatements.filter(
-      (statement) => stripCommentsAndStrings(statement, "duckdb").trim().length > 0
-    );
-    const statements = withSql.length > 0 ? withSql : allStatements;
+    const statements = dropCommentOnlyStatements(splitSQLStatements(sql, "duckdb"), "duckdb");
     if (statements.length > 1 && parameters && parameters.length > 0) {
       throw new Error("Parameters are not supported for multi-statement queries in DuckDB");
     }
@@ -894,7 +899,7 @@ export class DuckDBConnector implements Connector {
     if (!maxRows) {
       const reader = await this.runWithTimeout(() => prepared.runAndReadAll());
       const isQuery = reader.returnType === duckdb.ResultReturnType.QUERY_RESULT;
-      const rows = isQuery ? objectRows(reader.columnNames(), reader.getRowsJson()) : [];
+      const rows = isQuery ? objectRows(reader.columnNames(), readRows(duckdb, reader)) : [];
       return { sql: statement, rows, rowCount: isQuery ? rows.length : reader.rowsChanged };
     }
 
@@ -903,7 +908,7 @@ export class DuckDBConnector implements Connector {
       if (reader.returnType !== duckdb.ResultReturnType.QUERY_RESULT) {
         return { sql: statement, rows: [], rowCount: reader.rowsChanged };
       }
-      const all = reader.getRowsJson();
+      const all = readRows(duckdb, reader);
       const rows = objectRows(reader.columnNames(), all.slice(0, maxRows));
       const resultSet: SQLResultSet = { sql: statement, rows, rowCount: rows.length };
       if (all.length > maxRows) {

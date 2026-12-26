@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { loadTomlConfig, buildDSNFromSource, interpolateEnvVars, findUnresolvedEnvVars } from '../toml-loader.js';
 import type { SourceConfig } from '../../types/config.js';
-import { sourceConfigEquals } from '../../utils/config-watcher.js';
+import { sourceConfigEquals } from '../prepare.js';
 import { SQLiteConnector } from '../../connectors/sqlite/index.js';
 import { MAX_QUERY_TIMEOUT_SECONDS } from '../../utils/query-timeout.js';
 import { SQLServerConnector } from '../../connectors/sqlserver/index.js';
@@ -105,6 +105,13 @@ dsn = "postgres://user:pass@localhost:5432/testdb"
         user: 'user',
       });
       expect(result?.source).toBe('dbhub.toml');
+    });
+
+    it('should load a config file that starts with a UTF-8 BOM', () => {
+      const result = loadToml('\uFEFF[[sources]]\nid = "test_db"\ndsn = "sqlite:///:memory:"\n');
+
+      expect(result?.sources).toHaveLength(1);
+      expect(result?.sources[0].id).toBe('test_db');
     });
 
     it('should parse DSN and populate connection fields for sqlite', () => {
@@ -1046,6 +1053,16 @@ aws_profile = "development"
       const source = { id: 'test', dsn: 'postgres://user:pass@localhost:5432/db' } as SourceConfig;
 
       expect(buildDSNFromSource(source)).toBe('postgres://user:pass@localhost:5432/db');
+    });
+
+    it.each([
+      ['bracket an IPv6 host', '2001:db8::10', '[2001:db8::10]:5432'],
+      ['keep the brackets of an IPv6 host', '[::1]', '[::1]:5432'],
+      ['keep a port written in the host as it is', 'db.example.com:5433', 'db.example.com:5433:5432'],
+    ])('should %s', (_label, host, authority) => {
+      const source: SourceConfig = { id: 'test', type: 'postgres', host, user: 'user', password: 'pass', database: 'db' };
+
+      expect(buildDSNFromSource(source)).toBe(`postgres://user:pass@${authority}/db`);
     });
 
     // Each row is one branch of mergeSourceFieldsIntoDSN

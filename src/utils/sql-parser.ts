@@ -203,14 +203,16 @@ function continuedQuote(sql: string, j: number): number {
 
 // Matches $$ or $tag$ where tag is [a-zA-Z_]\w* (digits after $ do NOT start a tag, so $1 is safe)
 const dollarQuoteOpenRegex = /^\$([a-zA-Z_]\w*)?\$/;
+// PostgreSQL and DuckDB also accept non-ASCII letters in a tag (scan.l: dolq_start, dolq_cont).
+const postgresDollarQuoteOpenRegex = /^\$([a-zA-Z_\u0080-\uFFFF][\w\u0080-\uFFFF]*)?\$/;
 
-function scanDollarQuotedBlock(sql: string, i: number): SQLToken | null {
+function scanDollarQuotedBlock(sql: string, i: number, openRegex = dollarQuoteOpenRegex): SQLToken | null {
   if (sql[i] !== "$") { return null; }
   // $N where N is a digit is a positional parameter, not a dollar-quote
   const next = sql[i + 1];
   if (next >= "0" && next <= "9") { return null; }
   const remaining = sql.substring(i);
-  const m = dollarQuoteOpenRegex.exec(remaining);
+  const m = openRegex.exec(remaining);
   if (!m) { return null; }
   const tag = m[0];
   const bodyStart = i + tag.length;
@@ -265,7 +267,7 @@ export function scanPostgresIdentifier(sql: string, i: number): SQLToken | null 
     : null;
 }
 
-/** A `--` comment ending at CR or LF: DuckDB's lexer ends it at either. */
+/** A `--` comment ending at CR or LF: the PostgreSQL and DuckDB lexers end it at either. */
 function scanSingleLineCommentCrLf(sql: string, i: number): SQLToken | null {
   if (sql[i] !== "-" || sql[i + 1] !== "-") { return null; }
   let j = i;
@@ -273,18 +275,14 @@ function scanSingleLineCommentCrLf(sql: string, i: number): SQLToken | null {
   return { type: TokenType.Comment, end: j };
 }
 
-function scanTokenDuckdb(sql: string, i: number): SQLToken {
-  return scanSingleLineCommentCrLf(sql, i) ?? scanTokenPostgres(sql, i);
-}
-
 function scanTokenPostgres(sql: string, i: number): SQLToken {
-  return scanSingleLineComment(sql, i)
+  return scanSingleLineCommentCrLf(sql, i)
     ?? scanNestedMultiLineComment(sql, i)
     ?? scanPostgresEscapeString(sql, i)
     ?? scanPostgresIdentifier(sql, i)
     ?? scanSingleQuotedString(sql, i)
     ?? scanDoubleQuotedString(sql, i)
-    ?? scanDollarQuotedBlock(sql, i)
+    ?? scanDollarQuotedBlock(sql, i, postgresDollarQuoteOpenRegex)
     ?? plainToken(i);
 }
 
@@ -416,8 +414,8 @@ const dialectScanners: Record<SqlConnectorType, TokenScanner> = {
   clickhouse: scanTokenClickHouse,
   // DuckDB's parser is derived from PostgreSQL's: the same comments (nested
   // block comments included), '' and E'' strings, "" identifiers and dollar
-  // quoting; a `--` comment also ends at CR.
-  duckdb: scanTokenDuckdb,
+  // quoting.
+  duckdb: scanTokenPostgres,
 };
 
 function getScanner(dialect?: SqlConnectorType): TokenScanner {
@@ -458,7 +456,7 @@ function withBlockComments(scanToken: TokenScanner, scanBlockComment: typeof sca
  * next character in an ordinary '...' string too, not only in E'...'.
  */
 function scanTokenPostgresBackslashStrings(sql: string, i: number): SQLToken {
-  return scanSingleLineComment(sql, i)
+  return scanSingleLineCommentCrLf(sql, i)
     ?? scanNestedMultiLineComment(sql, i)
     ?? scanPostgresEscapeString(sql, i)
     ?? scanPostgresIdentifier(sql, i)
@@ -664,6 +662,17 @@ export function splitSQLStatements(sql: string, dialect?: SqlConnectorType): str
 }
 
 /**
+ * The pieces of a split that hold SQL. A comment after the last `;` splits off
+ * as a piece of its own; counted as a statement, it turns one statement into a
+ * batch and gets a result set of its own. When no piece holds SQL (the input
+ * is only a comment), they are all returned, so the engine answers for it.
+ */
+export function dropCommentOnlyStatements(statements: string[], dialect: SqlConnectorType): string[] {
+  const withSql = statements.filter((statement) => stripCommentsAndStrings(statement, dialect).trim().length > 0);
+  return withSql.length > 0 ? withSql : statements;
+}
+
+/**
  * splitSQLStatements under every reading of the dialect (see alternateScanners),
  * the default reading first. For read-only checks only: execution uses
  * splitSQLStatements.
@@ -682,6 +691,29 @@ export function hasConsistentSplit(sql: string, statements: string[], dialect: S
   return getAppendScanners(dialect).slice(1).every((scanToken) => {
     const other = splitWith(sql, scanToken, dialect);
     return other.length === statements.length && other.every((statement, i) => statement === statements[i]);
+  });
+}
+
+/** One way a server of the dialect might read a batch. */
+export interface BatchReading {
+  /** The statements, split as this reading splits them */
+  statements: string[];
+  /** Each statement with its comments and strings stripped, as this reading sees them */
+  stripped: string[];
+}
+
+/**
+ * A batch under every reading a server of the dialect might apply (see
+ * getAppendScanners), the default reading first. For a batch that
+ * hasConsistentSplit says cannot be split from its text alone.
+ */
+export function readBatchEveryWay(sql: string, dialect: SqlConnectorType): BatchReading[] {
+  return getAppendScanners(dialect).map((scanToken) => {
+    const statements = splitWith(sql, scanToken, dialect);
+    return {
+      statements,
+      stripped: statements.map((statement) => stripWith(scanText(statement, dialect), scanToken)),
+    };
   });
 }
 

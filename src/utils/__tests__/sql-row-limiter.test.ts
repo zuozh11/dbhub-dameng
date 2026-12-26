@@ -1,4 +1,5 @@
 import { describe, it, expect } from "vitest";
+import { isPostgresSelect } from "../postgres-sql.js";
 import { SQLRowLimiter } from "../sql-row-limiter.js";
 import type { SqlConnectorType } from "../../connectors/interface.js";
 
@@ -422,6 +423,60 @@ describe("SQLRowLimiter", () => {
     });
   });
 
+  describe("SELECT ... INTO", () => {
+    // It returns no rows, so a cap would only cut what it writes.
+    it.each([
+      "SELECT * INTO orders_backup FROM orders",
+      "SELECT TOP 5000 * INTO #recent FROM orders ORDER BY id DESC",
+      "WITH r AS (SELECT * FROM orders) SELECT * INTO orders_backup FROM r",
+      "SELECT * INTO orders_all FROM orders UNION ALL SELECT * FROM orders_archive",
+      "SELECT o.[id] INTO #backup FROM #orders o",
+      'SELECT o."id" INTO #backup FROM #orders o',
+      "SELECT o. /* key */ [id]INTO #backup FROM #orders o",
+      "SELECT 1. INTO #ones FROM orders",
+      "SELECT o.[insert], o.merge INTO #backup FROM #orders o",
+    ])("leaves %j as written on SQL Server", (sql) => {
+      expect(SQLRowLimiter.applyMaxRowsForSQLServerWithTruncationProbe(sql, 100)).toEqual({ sql, probeApplied: false });
+    });
+
+    it.each([
+      "SELECT * FROM orders INTO OUTFILE '/tmp/orders.csv'",
+      "SELECT * INTO OUTFILE '/tmp/orders.csv' FROM orders",
+      "SELECT COUNT(*) FROM orders INTO @n",
+      "SELECT 1.0INTO OUTFILE '/tmp/one.csv'",
+      "SELECT * FROM merge INTO OUTFILE '/tmp/merge.csv'",
+      "SELECT o.`id` INTO OUTFILE '/tmp/orders.csv' FROM orders o",
+      'SELECT o."id" INTO OUTFILE \'/tmp/orders.csv\' FROM orders o',
+    ])("leaves %j as written on MySQL", (sql) => {
+      // probeApplied: any rows that come back are still capped.
+      expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 100, "mysql")).toEqual({ sql, probeApplied: true });
+    });
+
+    it.each([
+      "INSERT IGNORE INTO t (n) VALUES (1), (2) RETURNING id",
+      "REPLACE INTO t (n) VALUES (1), (2) RETURNING id",
+    ])("does not cap what %j returns", (sql) => {
+      expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 1, "mariadb")).toEqual({ sql, probeApplied: false });
+    });
+
+    it("still caps a query that only mentions INTO", () => {
+      expect(SQLRowLimiter.applyMaxRowsForSQLServer("SELECT [into] FROM t -- into x", 5)).toBe(
+        "SELECT TOP 5 [into] FROM t -- into x"
+      );
+      expect(SQLRowLimiter.applyMaxRowsForSQLServer("SELECT * FROM t\nINSERT INTO log VALUES (1)", 5)).toBe(
+        "SELECT TOP 5 * FROM t\nINSERT INTO log VALUES (1)"
+      );
+      expect(
+        SQLRowLimiter.applyMaxRowsForSQLServer("SELECT * FROM t MERGE INTO u USING s ON 1=1 WHEN MATCHED THEN DELETE;", 5)
+      ).toBe("SELECT TOP 5 * FROM t MERGE INTO u USING s ON 1=1 WHEN MATCHED THEN DELETE;");
+      for (const column of ["t.into", "t. into", "t1. into", '"t". into', "col1into", ":into"]) {
+        expect(SQLRowLimiter.applyMaxRows(`SELECT ${column} FROM t`, 5, "sqlite")).toBe(
+          `SELECT ${column} FROM t\nLIMIT 5`
+        );
+      }
+    });
+  });
+
   describe("applyMaxRowsForOracle", () => {
     it("wraps a SELECT in an inline view capped with FETCH FIRST, probing with one extra row", () => {
       expect(SQLRowLimiter.applyMaxRowsForOracle("SELECT * FROM users", 100)).toBe(
@@ -715,6 +770,74 @@ describe("SQLRowLimiter", () => {
         sql: `SELECT * FROM (${sql}\n) AS subq LIMIT 101`,
         probeApplied: true,
       });
+    });
+
+    // PostgreSQL rejects a second LIMIT after the parentheses ("multiple LIMIT clauses not allowed").
+    it.each([
+      ["(SELECT * FROM t LIMIT 5)", "(SELECT * FROM t LIMIT 5)"],
+      ["(SELECT * FROM t LIMIT 500)", "(SELECT * FROM t LIMIT 100)"],
+      ["( ( SELECT * FROM t LIMIT 500 ) ) ; -- all", "( ( SELECT * FROM t LIMIT 100 ) ) ; -- all"],
+      ["((SELECT * FROM t) LIMIT 500)", "((SELECT * FROM t) LIMIT 100)"],
+      ["(SELECT * FROM t LIMIT $1)", "SELECT * FROM ((SELECT * FROM t LIMIT $1)\n) AS subq LIMIT 100"],
+      [
+        "(SELECT * FROM t FETCH FIRST 5 ROWS ONLY)",
+        "SELECT * FROM ((SELECT * FROM t FETCH FIRST 5 ROWS ONLY)\n) AS subq LIMIT 100",
+      ],
+      ["(SELECT * FROM t)", "(SELECT * FROM t)\nLIMIT 100"],
+      ["(SELECT 1 LIMIT 5) UNION (SELECT 2 LIMIT 5)", "(SELECT 1 LIMIT 5) UNION (SELECT 2 LIMIT 5)\nLIMIT 100"],
+    ])("uses the LIMIT inside parentheses around the whole statement: %s", (sql, expected) => {
+      const capped = SQLRowLimiter.applyMaxRows(sql, 100, "postgres");
+      expect(capped).toBe(expected);
+      expect(isPostgresSelect(capped)).toBe(true);
+    });
+
+    // The parentheses hold a LIMIT but are not the whole statement, so there is
+    // no count to tighten, and PostgreSQL rejects a second LIMIT after them.
+    it.each([
+      "(SELECT * FROM t LIMIT 5) ORDER BY 1",
+      "(SELECT * FROM t LIMIT 5) OFFSET 2",
+      "(SELECT * FROM t FETCH FIRST 5 ROWS ONLY) ORDER BY 1",
+      "WITH x AS (SELECT 1) (SELECT * FROM x LIMIT 5)",
+    ])("wraps a PostgreSQL query that cannot take another LIMIT: %s", (sql) => {
+      expect(isPostgresSelect(`${sql}\nLIMIT 100`)).toBeNull();
+
+      const capped = SQLRowLimiter.applyMaxRows(sql, 100, "postgres");
+
+      expect(capped).toBe(`SELECT * FROM (${sql}\n) AS subq LIMIT 100`);
+      expect(isPostgresSelect(capped)).toBe(true);
+      expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 100, "postgres")).toEqual({
+        sql: `SELECT * FROM (${sql}\n) AS subq LIMIT 101`,
+        probeApplied: true,
+      });
+    });
+
+    // A LIMIT in a string, a name or a subquery does not get in the way of the appended one.
+    it.each([
+      "SELECT * FROM t WHERE note = 'limit'",
+      "SELECT fetch_limit FROM t ORDER BY 1",
+      "SELECT * FROM (SELECT * FROM t LIMIT 5) s",
+      "(SELECT * FROM t) ORDER BY 1",
+    ])("still appends to a PostgreSQL query that can take a LIMIT: %s", (sql) => {
+      expect(SQLRowLimiter.applyMaxRows(sql, 100, "postgres")).toBe(`${sql}\nLIMIT 100`);
+    });
+
+    // SQLite has no LIMIT after a VALUES clause.
+    it.each([
+      ["SELECT id FROM t UNION VALUES (99)", true],
+      ["WITH x AS (SELECT 1) VALUES (1), (2)", true],
+      ["VALUES (99)", false], // Not a SELECT, so it is not capped at all
+      ["SELECT 1 UNION VALUES (2) UNION SELECT 3", false],
+      ["WITH x(n) AS (VALUES (1), (2)) SELECT n FROM x", false],
+      ["SELECT 'values' AS \"values\"", false],
+      ["SELECT x$values FROM t", false], // `$` is part of the name
+      ["SELECT :values, @values, $values", false], // parameters
+      ["SELECT 1 UNION ALL \uFEFFVALUES(2)", true], // SQLite skips a BOM in front of a token
+      ["SELECT x\uFEFFvalues FROM t", false], // but inside a name it is part of the name
+    ])("wraps a SQLite query that ends in VALUES: %s -> %s", (sql, wraps) => {
+      const appended = sql.startsWith("VALUES") ? sql : `${sql}\nLIMIT 100`;
+      expect(SQLRowLimiter.applyMaxRows(sql, 100, "sqlite")).toBe(
+        wraps ? `SELECT * FROM (${sql}\n) AS subq LIMIT 100` : appended
+      );
     });
 
     // A nested clause, qualified column, parameter or alias leaves the outer query uncapped.

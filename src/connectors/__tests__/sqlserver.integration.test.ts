@@ -482,6 +482,43 @@ describe('SQL Server Connector Integration Tests', () => {
       });
     });
 
+    it('should list the INCLUDE columns of an index apart from its key columns', async () => {
+      await execute('CREATE TABLE index_include (id INT PRIMARY KEY, a INT, b INT, c INT, d INT)');
+      await execute('CREATE INDEX index_include_cover ON index_include (b, a) INCLUDE (d, c)');
+      try {
+        const indexes = await sqlServerTest.connector.getTableIndexes('index_include', 'dbo');
+        expect(indexes.find((i) => i.index_name === 'index_include_cover')).toEqual({
+          index_name: 'index_include_cover',
+          column_names: ['b', 'a'],
+          included_columns: ['d', 'c'],
+          is_unique: false,
+          is_primary: false,
+        });
+      } finally {
+        await execute('DROP TABLE index_include');
+      }
+    });
+
+    it("should leave a scalar function's return value out of its parameters", async () => {
+      await execute(`
+        CREATE FUNCTION add_tax(@price DECIMAL(10, 2), @rate DECIMAL(4, 2))
+        RETURNS DECIMAL(10, 2)
+        AS
+        BEGIN
+          RETURN @price * (1 + @rate)
+        END
+      `);
+      try {
+        expect(await sqlServerTest.connector.getStoredProcedureDetail('add_tax', 'dbo')).toMatchObject({
+          procedure_type: 'function',
+          parameter_list: '@price IN decimal, @rate IN decimal',
+          return_type: 'decimal',
+        });
+      } finally {
+        await execute('DROP FUNCTION add_tax');
+      }
+    });
+
     it('should return the rows of a write with an OUTPUT clause as its only result set', async () => {
       const result = await execute(`
         INSERT INTO users (name, email, age) 

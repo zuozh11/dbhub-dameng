@@ -1,5 +1,5 @@
 import { readFileSync, realpathSync, statSync } from 'fs';
-import { homedir } from 'os';
+import { homedir, hostname, userInfo } from 'os';
 import { join } from 'path';
 import { expandHomeDir } from './home-dir.js';
 import SSHConfig from 'ssh-config';
@@ -43,6 +43,54 @@ function firstValue(value: string | string[]): string {
  */
 function expandHostNameTokens(hostName: string, hostAlias: string): string {
   return hostName.replace(/%([%h])/g, (_, token: string) => (token === '%' ? '%' : hostAlias));
+}
+
+/**
+ * Expand the tokens OpenSSH accepts in `IdentityFile` (TOKENS in ssh_config(5)),
+ * so that entries like `%d/.ssh/id_%h` or `~/.ssh/%r@%h` point at the same file
+ * as they do for `ssh`. `%p`, `%r` and `%j` come from the stanza's own `Port`,
+ * `User` and `ProxyJump`, not from a value given elsewhere (a TOML `ssh_port`,
+ * say). `%C` (a hash of the connection) is not expanded, and neither is `%r`
+ * when the stanza has no `User` (a ProxyJump hop takes it from the target) or
+ * `%j` when the `ProxyJump` cannot be read; an entry left with a token in it
+ * won't name an existing file, so it is passed over.
+ */
+function expandIdentityFileTokens(
+  identityFile: string,
+  target: { host: string; alias: string; port?: number; user?: string; hostKeyAlias?: string; proxyJump?: string }
+): string {
+  return identityFile.replace(/%(.)/g, (match, token: string) => {
+    switch (token) {
+      case '%': return '%';
+      case 'd': return homedir();
+      case 'u': return userInfo().username;
+      case 'i': return String(userInfo().uid);
+      case 'l': return hostname();
+      case 'L': return hostname().split('.')[0];
+      case 'h': return target.host;
+      case 'n': return target.alias;
+      case 'k': return target.hostKeyAlias ?? target.alias;
+      case 'p': return String(target.port ?? 22);
+      case 'r': return target.user ?? match;
+      case 'j': return jumpHostToken(target.proxyJump) ?? match;
+      default: return match;
+    }
+  });
+}
+
+/**
+ * What `%j` stands for: the host name of the hop that connects to the target,
+ * which is the last of a `ProxyJump` list, without its user, port or `ssh://`.
+ * Nothing when there is no `ProxyJump` or it is `none`. Undefined when the
+ * directive cannot be read.
+ */
+function jumpHostToken(proxyJump: string | undefined): string | undefined {
+  try {
+    const hops = parseJumpHosts(proxyJump ?? '');
+    return hops[hops.length - 1]?.host ?? '';
+  } catch {
+    return undefined;
+  }
 }
 
 /**
@@ -177,7 +225,17 @@ export function parseSSHConfig(
     if (hostConfig.IdentityFile) {
       // SSH config can have multiple IdentityFile entries, in this stanza or from
       // several matching ones. Like `ssh`, pass over the files that don't exist.
-      const identityFiles = [hostConfig.IdentityFile].flat();
+      const target = {
+        host: sshConfig.host ?? hostAlias,
+        alias: hostAlias,
+        port: sshConfig.port,
+        user: sshConfig.username,
+        hostKeyAlias: hostConfig.HostKeyAlias ? firstValue(hostConfig.HostKeyAlias) : undefined,
+        proxyJump: hostConfig.ProxyJump ? firstValue(hostConfig.ProxyJump) : undefined,
+      };
+      const identityFiles = [hostConfig.IdentityFile]
+        .flat()
+        .map((identityFile) => expandIdentityFileTokens(identityFile, target));
 
       // Resolve symlinks (important for Windows where .ssh may be a junction)
       sshConfig.privateKey = identityFiles.map(resolveSymlink).find(isFile);

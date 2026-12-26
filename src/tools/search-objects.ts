@@ -1,8 +1,7 @@
 import { z } from "zod";
 import { isSqlConnectorType, type Connector } from "../connectors/interface.js";
 import { quoteQualifiedIdentifier } from "../utils/identifier-quoter.js";
-import { BUILTIN_TOOL_SEARCH_OBJECTS } from "./builtin-tools.js";
-import { resolveTrackedToolName, runToolRequest, ToolError } from "../utils/tool-handler-helpers.js";
+import { runToolRequest, ToolError, type ToolBinding } from "../utils/tool-handler-helpers.js";
 
 /**
  * Object types that can be searched
@@ -26,7 +25,7 @@ export const searchDatabaseObjectsSchema = {
     .string()
     .optional()
     .default("%")
-    .describe("LIKE pattern (% = any chars, _ = one char)"),
+    .describe("LIKE pattern (% = any chars, _ = one char, \\ escapes them)"),
   schema: z
     .string()
     .optional()
@@ -54,16 +53,30 @@ export const searchDatabaseObjectsInputSchema = z.object(searchDatabaseObjectsSc
 
 /**
  * Convert SQL LIKE pattern to JavaScript regex
- * Supports % (any chars) and _ (single char)
+ * Supports % (any chars) and _ (single char), and a backslash before %, _ or
+ * another backslash to match that character literally, as LIKE does by
+ * default on PostgreSQL and MySQL (`order\_%` finds `order_items` but not
+ * `orders`). A backslash before anything else is kept as is.
  */
 function likePatternToRegex(pattern: string): RegExp {
-  // Escape special regex characters except % and _
-  const escaped = pattern
-    .replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-    .replace(/%/g, ".*")
-    .replace(/_/g, ".");
+  const literal = (char: string) => char.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  let source = "";
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i];
+    const next = pattern[i + 1];
+    if (char === "\\" && (next === "%" || next === "_" || next === "\\")) {
+      source += literal(next);
+      i++;
+    } else if (char === "%") {
+      source += ".*";
+    } else if (char === "_") {
+      source += ".";
+    } else {
+      source += literal(char);
+    }
+  }
 
-  return new RegExp(`^${escaped}$`, "i");
+  return new RegExp(`^${source}$`, "i");
 }
 
 /**
@@ -74,7 +87,7 @@ function likePatternToRegex(pattern: string): RegExp {
  * MySQL/MariaDB DSN) so searches don't leak across every database on the
  * server. When the connector reports no default (null) — or doesn't implement
  * getDefaultSchema at all — it falls back to the full getSchemas() list, which
- * for PostgreSQL/SQL Server/SQLite is already scoped to the connected database.
+ * for PostgreSQL/SQL Server/SQLite/DuckDB is already scoped to the connected database.
  */
 async function resolveDefaultSchemas(connector: Connector): Promise<string[]> {
   if (connector.getDefaultSchema) {
@@ -647,7 +660,7 @@ async function searchIndexes(
 /**
  * Create a search_database_objects tool handler
  */
-export function createSearchDatabaseObjectsToolHandler(sourceId?: string) {
+export function createSearchDatabaseObjectsToolHandler(binding: ToolBinding) {
   return async (args: any, extra: any) => {
     const {
       object_type,
@@ -667,8 +680,7 @@ export function createSearchDatabaseObjectsToolHandler(sourceId?: string) {
 
     return runToolRequest(
       {
-        sourceId,
-        toolName: resolveTrackedToolName(sourceId, BUILTIN_TOOL_SEARCH_OBJECTS),
+        binding,
         sql: `search_objects(object_type=${object_type}, pattern=${pattern}, schema=${schema || "all"}, table=${table || "all"}, detail_level=${detail_level})`,
         extra,
         describeError: (error) => ({
@@ -680,8 +692,6 @@ export function createSearchDatabaseObjectsToolHandler(sourceId?: string) {
         const source = await connect();
         // One view for the whole search, where the engine's objects come from a sample
         const connector = source.beginSearch?.() ?? source;
-
-        // Tool is already registered, so it's enabled (no need to check)
 
         // Validate table parameter
         if (table) {

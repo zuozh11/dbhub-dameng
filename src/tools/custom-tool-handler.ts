@@ -12,6 +12,7 @@ import {
   runToolRequest,
   ToolError,
   toStatementsPayload,
+  type ToolBinding,
 } from "../utils/tool-handler-helpers.js";
 import { policyFromReadonly, isReadOnlyPolicy, sqlVerdict } from "../utils/sql-access-policy.js";
 
@@ -47,9 +48,16 @@ export function buildZodSchemaFromParameters(
       case "boolean":
         fieldSchema = z.boolean().describe(param.description);
         break;
-      case "array":
-        fieldSchema = z.array(z.unknown()).describe(param.description);
+      case "array": {
+        // List string values in the published schema, as for a string parameter.
+        const allowed = param.allowed_values;
+        const item =
+          allowed?.length && allowed.every((value) => typeof value === "string")
+            ? z.enum(allowed as [string, ...string[]])
+            : z.unknown();
+        fieldSchema = z.array(item).describe(param.description);
         break;
+      }
       default:
         throw new Error(`Unsupported parameter type: ${param.type}`);
     }
@@ -59,9 +67,13 @@ export function buildZodSchemaFromParameters(
       if (param.type === "string") {
         fieldSchema = z.enum(param.allowed_values as [string, ...string[]]).describe(param.description);
       } else {
-        // For non-string types, use refine to validate against allowed values
+        // For non-string types, use refine to validate against allowed values.
+        // For an array, the allowed values are those of its elements.
         fieldSchema = fieldSchema.refine(
-          (val) => param.allowed_values!.includes(val),
+          (val) =>
+            (Array.isArray(val) ? val : [val]).every((item) =>
+              param.allowed_values!.includes(item)
+            ),
           {
             message: `Value must be one of: ${param.allowed_values.join(", ")}`,
           }
@@ -84,8 +96,8 @@ export function buildZodSchemaFromParameters(
  * Wrapped input schema per tool config, cached by config object identity.
  * createServer() runs per HTTP request, and both registration and the handler
  * need the same schema — the cache means each ToolConfig's schema is built
- * once (hot reload produces new config objects, so stale entries just get
- * garbage collected).
+ * once (a reload gives an edited tool a new config object, so stale entries
+ * just get garbage collected).
  */
 const customToolInputSchemas = new WeakMap<CustomToolConfig, z.ZodObject<Record<string, z.ZodTypeAny>>>();
 
@@ -100,10 +112,11 @@ export function getCustomToolInputSchema(toolConfig: CustomToolConfig): z.ZodObj
 
 /**
  * Create a custom tool handler for a user-defined SQL tool
- * @param toolConfig Tool configuration from TOML
+ * @param binding The tool, as configured in TOML, and the source it runs on
  * @returns Handler function compatible with MCP server.registerTool
  */
-export function createCustomToolHandler(toolConfig: CustomToolConfig) {
+export function createCustomToolHandler(binding: ToolBinding<CustomToolConfig>) {
+  const toolConfig = binding.tool;
   // Same schema object the tool was registered with (cached per config)
   const zodSchema = getCustomToolInputSchema(toolConfig);
 
@@ -112,8 +125,7 @@ export function createCustomToolHandler(toolConfig: CustomToolConfig) {
 
     return runToolRequest(
       {
-        sourceId: toolConfig.source,
-        toolName: toolConfig.name,
+        binding,
         sql: toolConfig.statement,
         extra,
         describeError: (error) => {

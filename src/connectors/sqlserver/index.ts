@@ -378,7 +378,14 @@ export class SQLServerConnector implements Connector {
                  i.is_unique,
                  i.is_primary_key,
                  c.name AS column_name,
-                 ic.key_ordinal
+                 ic.key_ordinal,
+                 -- A columnstore index (type 5, 6) has no key columns and
+                 -- reports every column as included; list those as its
+                 -- columns. XML (3) and spatial (4) indexes don't support
+                 -- INCLUDE, so their column is always is_included_column = 0.
+                 -- https://learn.microsoft.com/en-us/sql/relational-databases/system-catalog-views/sys-index-columns-transact-sql
+                 CASE WHEN ic.is_included_column = 1 AND i.type NOT IN (5, 6)
+                      THEN 1 ELSE 0 END AS is_included
           FROM sys.indexes i
                    INNER JOIN
                sys.index_columns ic ON i.object_id = ic.object_id AND i.index_id = ic.index_id
@@ -391,18 +398,27 @@ export class SQLServerConnector implements Connector {
           WHERE t.name = @tableName
             AND s.name = @schema
           ORDER BY i.name,
-                   ic.key_ordinal
+                   is_included,
+                   ic.key_ordinal,
+                   ic.index_column_id
       `;
 
       const result = await request.query(query);
 
       return groupIndexColumns(
         result.recordset,
-        (row: { index_name: string; column_name: string; is_unique: unknown; is_primary_key: unknown }) => ({
+        (row: {
+          index_name: string;
+          column_name: string;
+          is_unique: unknown;
+          is_primary_key: unknown;
+          is_included: unknown;
+        }) => ({
           indexName: row.index_name,
           columnName: row.column_name,
           isUnique: !!row.is_unique,
           isPrimary: !!row.is_primary_key,
+          isIncluded: !!row.is_included,
         })
       );
     } catch (error) {
@@ -665,10 +681,16 @@ export class SQLServerConnector implements Connector {
 
       const parameterResult = await request.query(parameterQuery);
 
+      // A scalar function's return value is listed here too, at
+      // ORDINAL_POSITION 0 with no name; it is reported as return_type.
+      const parameters = parameterResult.recordset.filter(
+        (param: { ORDINAL_POSITION: number }) => param.ORDINAL_POSITION > 0
+      );
+
       // Format the parameter list
       let parameterList = "";
-      if (parameterResult.recordset.length > 0) {
-        parameterList = parameterResult.recordset
+      if (parameters.length > 0) {
+        parameterList = parameters
           .map(
             (param: {
               CHARACTER_MAXIMUM_LENGTH: number;

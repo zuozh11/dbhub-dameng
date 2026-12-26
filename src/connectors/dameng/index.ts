@@ -11,7 +11,7 @@ import {
   SQLResultSet,
   HealthCheckResult,
 } from "../interface.js";
-import { SafeURL } from "../../utils/safe-url.js";
+import { SafeURL, bracketIPv6 } from "../../utils/safe-url.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { splitSQLStatements, LEADING_SQL_NOISE } from "../../utils/sql-parser.js";
 import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
@@ -38,7 +38,7 @@ class DamengDSNParser implements DSNParser {
     if (!url.hostname || !url.username) throw new Error("Dameng DSN requires host and user");
     const params = new URLSearchParams();
     url.forEachSearchParam((value, key) => params.set(key, value));
-    if (url.pathname.length > 1) params.set("schema", decodeURIComponent(url.pathname.slice(1)));
+    if (url.pathname.length > 1) params.set("schema", url.database);
     if (config?.connectionTimeoutSeconds !== undefined) {
       params.set("connectTimeout", String(config.connectionTimeoutSeconds * 1000));
     }
@@ -49,7 +49,7 @@ class DamengDSNParser implements DSNParser {
       poolMax: config?.poolMaxConnections ?? 4,
       connectString:
         `dm://${encodeURIComponent(url.username)}:${encodeURIComponent(url.password)}` +
-        `@${url.hostname}:${url.port || 5236}?${params}`,
+        `@${bracketIPv6(url.hostname)}:${url.port || 5236}?${params}`,
     };
   }
 }

@@ -20,6 +20,7 @@ import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
 import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
 import { quoteIdentifier } from "../../utils/identifier-quoter.js";
 import { appendSqlComment, prepareSqlBatch } from "../../utils/sql-comment.js";
+import { dropCommentOnlyStatements } from "../../utils/sql-parser.js";
 import { getApplicationName } from "../../utils/app-identity.js";
 import { objectRows } from "../../utils/result-columns.js";
 import { FailedToReadCertificate } from "./failed-to-read-certificate.js";
@@ -335,7 +336,6 @@ export class PostgresConnector implements Connector {
         this.pool = null;
         await closeQuietly(() => pool.end());
       }
-      console.error("Failed to connect to PostgreSQL database:", err);
       throw err;
     }
   }
@@ -761,7 +761,11 @@ export class PostgresConnector implements Connector {
     const backendPid = (client as unknown as { processID: number | null }).processID;
     let isClientDiscarded = false;
     try {
-      const { statements, sqlComment } = prepareSqlBatch(sql, "postgres", options.sqlComment);
+      const { statements: allStatements, sqlComment } = prepareSqlBatch(sql, "postgres", options.sqlComment);
+      // A trailing comment left in would make a single statement look like a
+      // batch: wrapped in BEGIN (which VACUUM and CREATE INDEX CONCURRENTLY
+      // refuse), refused its bound parameters, and given an empty result set.
+      const statements = dropCommentOnlyStatements(allStatements, "postgres");
       const isSingleStatement = statements.length === 1;
 
       // Parameters are not supported for multi-statement queries
