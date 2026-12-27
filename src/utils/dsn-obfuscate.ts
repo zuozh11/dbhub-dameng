@@ -259,7 +259,7 @@ function protocolToConnectorType(protocol: string): ConnectorType | undefined {
     'redis': 'redis',
     'rediss': 'redis'
   };
-  return Object.hasOwn(mapping, protocol) ? mapping[protocol] : undefined;
+  return Object.prototype.hasOwnProperty.call(mapping, protocol) ? mapping[protocol] : undefined;
 }
 
 /**
