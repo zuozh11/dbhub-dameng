@@ -1,4 +1,3 @@
-import { splitPLSQLStatements } from "../connectors/dameng/plsql.js";
 import type { SqlConnectorType } from "../connectors/interface.js";
 
 const TokenType = { Plain: 0, Comment: 1, QuotedBlock: 2 } as const;
@@ -404,12 +403,12 @@ function scanTokenClickHouse(sql: string, i: number): SQLToken {
 type TokenScanner = (sql: string, i: number) => SQLToken;
 
 const dialectScanners: Record<SqlConnectorType, TokenScanner> = {
-  dameng: scanTokenOracle,
   postgres: scanTokenPostgres,
   mysql: scanTokenMySQL,
   mariadb: scanTokenMySQL,
   sqlite: scanTokenSQLite,
   sqlserver: scanTokenSQLServer,
+  dameng: scanTokenOracle,
   oracle: scanTokenOracle,
   clickhouse: scanTokenClickHouse,
   // DuckDB's parser is derived from PostgreSQL's: the same comments (nested
@@ -655,9 +654,6 @@ export const LEADING_SQL_NOISE = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/;
  * When no dialect is specified, only ANSI SQL syntax is recognized.
  */
 export function splitSQLStatements(sql: string, dialect?: SqlConnectorType): string[] {
-  if (dialect === "dameng" || dialect === "oracle") {
-    return splitPLSQLStatements(sql, blankCommentsAndStrings(sql, dialect));
-  }
   return splitWith(sql, getScanner(dialect), dialect);
 }
 
@@ -678,9 +674,6 @@ export function dropCommentOnlyStatements(statements: string[], dialect: SqlConn
  * splitSQLStatements.
  */
 export function splitSQLStatementVariants(sql: string, dialect?: SqlConnectorType): string[][] {
-  if (dialect === "dameng" || dialect === "oracle") {
-    return [splitSQLStatements(sql, dialect)];
-  }
   return getAllScanners(dialect).map((scanToken) => splitWith(sql, scanToken, dialect));
 }
 
@@ -912,7 +905,7 @@ function splitOracleStatements(sql: string): string[] {
 
 function splitWith(sql: string, scanToken: TokenScanner, dialect?: SqlConnectorType): string[] {
   // Oracle has a single reading, so the scanner is always the dialect's own.
-  if (dialect === "oracle") { return splitOracleStatements(sql); }
+  if (dialect === "oracle" || dialect === "dameng") { return splitOracleStatements(sql); }
   const text = scanText(sql, dialect);
   const statements: string[] = [];
   const body = hasCompoundBodies(dialect) ? newCompoundBody() : undefined;

@@ -96,54 +96,6 @@ const mysqlFamilyFunctions = [
   "keyring_key_generate",
 ] as const;
 
-const oracleCompatibleReadOnlyRules: ReadOnlyRules = {
-  // Oracle's native form is `EXPLAIN PLAN FOR <stmt>`; the connector accepts
-  // both that and a bare `EXPLAIN <stmt>` and reads the plan back through
-  // DBMS_XPLAN (see OracleConnector.explainQuery). EXPLAIN PLAN only parses
-  // the statement, it never executes it.
-  keywords: ["select", "with", "explain"],
-  // Object type whose methods fetch a URL
-  functions: ["httpuritype"],
-  packages: [
-    // Network
-    "utl_http",
-    "utl_tcp",
-    "utl_smtp",
-    "utl_mail",
-    "utl_inaddr",
-    "utl_dbws",
-    "dbms_ldap",
-    "httpuritype",
-    "urifactory",
-    "apex_web_service",
-    "dbms_cloud",
-    // Files
-    "utl_file",
-    "dbms_lob",
-    "dbms_xslprocessor",
-    "dbms_advisor",
-    // Code or SQL passed as text
-    "dbms_sql",
-    "dbms_scheduler",
-    "dbms_java",
-    "dbms_xmlgen",
-    "dbms_xmlquery",
-    "dbms_aw",
-    // Locks and messages outside the transaction
-    "dbms_lock",
-    "dbms_pipe",
-    "dbms_alert",
-  ],
-  patterns: [
-    // A sequence value is used up even in a READ ONLY transaction.
-    /\.\s*nextval\b/i,
-    // Members of the packages above that are called without parentheses
-    /\butl_inaddr\s*\.\s*get_host_(?:name|address)\b/i,
-    /\bdbms_sql\s*\.\s*open_cursor\b/i,
-  ],
-  statementWords: NO_STATEMENT_WORDS,
-};
-
 export const readOnlyRules: Record<SqlConnectorType, ReadOnlyRules> = {
   // Classified from the parser's AST (postgres-sql.ts), which matches
   // `functions` against the name as PostgreSQL resolves it.
@@ -343,9 +295,54 @@ export const readOnlyRules: Record<SqlConnectorType, ReadOnlyRules> = {
       ],
     },
   },
-  oracle: oracleCompatibleReadOnlyRules,
-  // Dameng uses Oracle-compatible SQL and package-style calls.
-  dameng: oracleCompatibleReadOnlyRules,
+  get dameng() { return this.oracle; },
+  oracle: {
+    // Oracle's native form is `EXPLAIN PLAN FOR <stmt>`; the connector accepts
+    // both that and a bare `EXPLAIN <stmt>` and reads the plan back through
+    // DBMS_XPLAN (see OracleConnector.explainQuery). EXPLAIN PLAN only parses
+    // the statement, it never executes it.
+    keywords: ["select", "with", "explain"],
+    // Object type whose methods fetch a URL
+    functions: ["httpuritype"],
+    packages: [
+      // Network
+      "utl_http",
+      "utl_tcp",
+      "utl_smtp",
+      "utl_mail",
+      "utl_inaddr",
+      "utl_dbws",
+      "dbms_ldap",
+      "httpuritype",
+      "urifactory",
+      "apex_web_service",
+      "dbms_cloud",
+      // Files
+      "utl_file",
+      "dbms_lob",
+      "dbms_xslprocessor",
+      "dbms_advisor",
+      // Code or SQL passed as text
+      "dbms_sql",
+      "dbms_scheduler",
+      "dbms_java",
+      "dbms_xmlgen",
+      "dbms_xmlquery",
+      "dbms_aw",
+      // Locks and messages outside the transaction
+      "dbms_lock",
+      "dbms_pipe",
+      "dbms_alert",
+    ],
+    patterns: [
+      // A sequence value is used up even in a READ ONLY transaction.
+      /\.\s*nextval\b/i,
+      // Members of the packages above that are called without parentheses
+      /\butl_inaddr\s*\.\s*get_host_(?:name|address)\b/i,
+      /\bdbms_sql\s*\.\s*open_cursor\b/i,
+    ],
+    statementWords: NO_STATEMENT_WORDS,
+  },
   clickhouse: {
     // EXPLAIN never executes the statement on ClickHouse (there is no ANALYZE
     // form); EXISTS is its "does this table exist" statement.

@@ -75,7 +75,7 @@ export function findSqlServerWord(strippedSQL: string, words: readonly string[])
 /** What may stand between a called name and its `(`: on Oracle, a database link too. */
 const callOpening: Partial<Record<SqlConnectorType, string>> = {
   oracle: "\\s*(?:@[\\s\\w$#.@]*)?\\(",
-  dameng: "\\s*(?:@[\\s\\w$#.@]*)?\\(",
+  get dameng() { return this.oracle; },
 };
 
 /** Per engine, the function and package calls its rules refuse, or null when there are none. */
@@ -135,7 +135,6 @@ const mutatingPatterns: Partial<Record<SqlConnectorType, RegExp>> = {
   sqlite: mutatingPatternWithReplace,
   sqlserver: mutatingPatternSqlServer,
   oracle: mutatingPattern,
-  dameng: mutatingPattern,
   clickhouse: mutatingPattern,
   duckdb: mutatingPattern,
 };

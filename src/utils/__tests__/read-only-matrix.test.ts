@@ -10,7 +10,7 @@ import { policyFromReadonly, sqlVerdict } from "../sql-access-policy.js";
  * must be refused, or the reason the engine has no such thing.
  */
 type Cell = readonly string[] | { notApplicable: string };
-type Row = Record<Exclude<SqlConnectorType, "dameng">, Cell>;
+type Row = Record<SqlConnectorType, Cell>;
 
 const none = (reason: string): Cell => ({ notApplicable: reason });
 const every = (...sql: string[]): Row => ({
@@ -302,7 +302,7 @@ const attacks: Record<string, Row> = {
 };
 
 /** Reads that look like one of the attacks above and must keep working. */
-const reads: Record<Exclude<SqlConnectorType, "dameng">, readonly string[]> = {
+const reads: Record<SqlConnectorType, readonly string[]> = {
   postgres: [
     "SELECT load_file, dblink FROM t",
     "SELECT 1 DELETE FROM t",
@@ -368,9 +368,7 @@ const verdict = (dialect: SqlConnectorType, sql: string) =>
 
 describe("read-only mode refuses what", () => {
   describe.each(Object.entries(attacks))("%s", (_attack, row) => {
-    // Dameng shares the Oracle-compatible read-only rule set; exercise the same
-    // cases with its own scanner and statement splitter.
-    const cases = Object.entries({ ...row, dameng: row.oracle }).flatMap(([dialect, cell]) =>
+    const cases = Object.entries(row).flatMap(([dialect, cell]) =>
       "notApplicable" in cell ? [] : cell.map((sql) => [dialect as SqlConnectorType, sql] as const)
     );
     it.each(cases)("%s: %s", (dialect, sql) => {
@@ -392,7 +390,7 @@ describe("read-only mode refuses what", () => {
 });
 
 describe("read-only mode allows", () => {
-  const cases = Object.entries({ ...reads, dameng: reads.oracle }).flatMap(([dialect, sqls]) =>
+  const cases = Object.entries(reads).flatMap(([dialect, sqls]) =>
     sqls.map((sql) => [dialect as SqlConnectorType, sql] as const)
   );
   it.each(cases)("%s: %s", (dialect, sql) => {

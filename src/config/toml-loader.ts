@@ -4,13 +4,7 @@ import toml from "@iarna/toml";
 import type { AccessConfig, SourceConfig, TomlConfig, UnvalidatedToolConfig } from "../types/config.js";
 import { parseCommandLineArgs, requireFlagValue } from "./env.js";
 import { validateAccessConfig } from "./access-config.js";
-import {
-  parseConnectionInfoFromDSN,
-  getDefaultPortForType,
-  protocolToConnectorType,
-  supportedDatabaseProtocols,
-  type ParsedConnectionInfo,
-} from "../utils/dsn-obfuscate.js";
+import { parseConnectionInfoFromDSN, getDefaultPortForType, type ParsedConnectionInfo } from "../utils/dsn-obfuscate.js";
 import { SafeURL, bracketIPv6 } from "../utils/safe-url.js";
 import { expandHomeDir } from "../utils/home-dir.js";
 import { parseHostKeyFingerprints } from "../utils/ssh-host-key.js";
@@ -805,12 +799,15 @@ function validateSourceConfig(source: SourceConfig, configPath: string): void {
   }
 
   // Validate type if provided
-  if (source.type && protocolToConnectorType(source.type) !== source.type) {
-    const validTypes = supportedDatabaseProtocols.filter((type) => protocolToConnectorType(type) === type);
-    throw new Error(
-      `Configuration file ${configPath}: source '${source.id}' has invalid type '${source.type}'. ` +
-        `Valid types: ${validTypes.join(", ")}`
-    );
+  if (source.type) {
+    const validTypes = ["postgres", "mysql", "mariadb", "sqlserver", "sqlite", "oracle", "clickhouse", "duckdb", "mongodb", "redis"];
+    validTypes.push("dameng");
+    if (!validTypes.includes(source.type)) {
+      throw new Error(
+        `Configuration file ${configPath}: source '${source.id}' has invalid type '${source.type}'. ` +
+          `Valid types: ${validTypes.join(", ")}`
+      );
+    }
   }
 
   // Validate AWS IAM auth fields

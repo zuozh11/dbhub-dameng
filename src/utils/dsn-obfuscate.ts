@@ -239,27 +239,27 @@ export function getDatabaseTypeFromDSN(dsn: string): ConnectorType | undefined {
   return protocolToConnectorType(protocol);
 }
 
-const protocolTypes: Readonly<Record<string, ConnectorType>> = {
-  postgres: 'postgres',
-  postgresql: 'postgres',
-  mysql: 'mysql',
-  mariadb: 'mariadb',
-  sqlserver: 'sqlserver',
-  sqlite: 'sqlite',
-  oracle: 'oracle',
-  clickhouse: 'clickhouse',
-  dameng: 'dameng',
-  duckdb: 'duckdb',
-  mongodb: 'mongodb',
-  'mongodb+srv': 'mongodb',
-  redis: 'redis',
-  rediss: 'redis',
-};
-
-export const supportedDatabaseProtocols: readonly string[] = Object.keys(protocolTypes);
-
-export function protocolToConnectorType(protocol: string): ConnectorType | undefined {
-  return Object.prototype.hasOwnProperty.call(protocolTypes, protocol) ? protocolTypes[protocol] : undefined;
+/**
+ * Maps a protocol string to a ConnectorType
+ */
+function protocolToConnectorType(protocol: string): ConnectorType | undefined {
+  const mapping: Record<string, ConnectorType> = {
+    'postgres': 'postgres',
+    'postgresql': 'postgres',
+    'mysql': 'mysql',
+    'mariadb': 'mariadb',
+    'sqlserver': 'sqlserver',
+    'sqlite': 'sqlite',
+    'dameng': 'dameng',
+    'oracle': 'oracle',
+    'clickhouse': 'clickhouse',
+    'duckdb': 'duckdb',
+    'mongodb': 'mongodb',
+    'mongodb+srv': 'mongodb',
+    'redis': 'redis',
+    'rediss': 'redis'
+  };
+  return Object.hasOwn(mapping, protocol) ? mapping[protocol] : undefined;
 }
 
 /**
@@ -271,11 +271,11 @@ export function protocolToConnectorType(protocol: string): ConnectorType | undef
  */
 export function getDefaultPortForType(type: ConnectorType, sslmode?: string): number | undefined {
   const ports: Record<ConnectorType, number | undefined> = {
-    'dameng': 5236,
     'postgres': 5432,
     'mysql': 3306,
     'mariadb': 3306,
     'sqlserver': 1433,
+    'dameng': 5236,
     'oracle': 1521,
     'clickhouse': sslmode === 'require' || sslmode === 'verify-full' ? 8443 : 8123,
     'sqlite': undefined,
