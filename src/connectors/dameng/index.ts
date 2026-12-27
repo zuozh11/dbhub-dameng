@@ -82,6 +82,7 @@ export class DamengConnector extends DamengCatalog implements Connector {
         );
         this.defaultSchema = result.rows![0].SCHEMA_NAME;
         if (initScript) {
+          config?.onInitScriptStart?.();
           for (const sql of splitSQLStatements(initScript, "dameng")) {
             await conn.execute(sql, [], { autoCommit: true });
           }

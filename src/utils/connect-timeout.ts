@@ -90,6 +90,7 @@ const CONNECT_LIMIT: Record<ConnectorType, "limited" | "never"> = {
   sqlserver: "limited",
   mongodb: "limited",
   redis: "limited",
+  dameng: "limited",
   oracle: "limited",
   clickhouse: "limited",
   sqlite: "never",
