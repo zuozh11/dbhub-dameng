@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import { fakeMysqlProbe } from "./shared/fake-mysql-probe.js";
 import {
   CLIENT_QUERY_TIMEOUT_GRACE_MS,
   MAX_QUERY_TIMEOUT_SECONDS,
@@ -46,6 +47,7 @@ const MARIADB_COMMIT = readOnlyClose("tx_read_only", "COMMIT", 0);
  */
 
 const mysqlCreatePool = vi.fn();
+const mysqlCreateConnection = vi.fn();
 const mariadbCreatePool = vi.fn();
 
 vi.mock("mysql2/promise", () => ({
@@ -56,8 +58,19 @@ vi.mock("mysql2/promise", () => ({
   },
 }));
 
+// The connection connect() opens to read the server's version, before the pool.
+vi.mock("mysql2", () => ({
+  default: {
+    get createConnection() {
+      return mysqlCreateConnection;
+    },
+  },
+}));
+
 vi.mock("mariadb", () => ({
   createPool: (...args: any[]) => mariadbCreatePool(...args),
+  // The one connection connect() opens and closes before it creates the pool.
+  createConnection: async () => ({ query: async () => [{ 1: 1 }], end: async () => undefined }),
 }));
 
 const { MySQLConnector } = await import("../mysql/index.js");
@@ -97,6 +110,9 @@ function makeFakePool(
     }),
     release: vi.fn(),
     destroy: vi.fn(),
+    // mysql2's promise connection wraps the callback-style one, which has the
+    // socket. Discarding a connection closes it outright.
+    connection: { stream: { destroy: vi.fn() } },
   };
   const pool = {
     // Connect-time flavor probe.
@@ -122,6 +138,9 @@ const asMariadb = (rows: any[]) => rows;
 
 async function connectMysql(pool: any, config?: { queryTimeoutSeconds?: number }) {
   mysqlCreatePool.mockReturnValue(pool);
+  // connect() asks the server about itself on a connection of its own, which
+  // answers as the fake pool's connect-time probe does.
+  mysqlCreateConnection.mockReturnValue(fakeMysqlProbe((sql) => pool.query(sql)));
   const connector = new MySQLConnector();
   await connector.connect("mysql://user:pass@localhost:3306/db", undefined, config);
   return connector;
@@ -129,8 +148,18 @@ async function connectMysql(pool: any, config?: { queryTimeoutSeconds?: number }
 
 async function connectMariadb(pool: any, config?: { queryTimeoutSeconds?: number }) {
   mariadbCreatePool.mockReturnValue(pool);
+  // connect() runs its first query on a connection it takes from the pool.
+  // Give it one of its own, so the pool's connection and getConnection record
+  // only what the calls under test do.
+  const getConnection = pool.getConnection;
+  pool.getConnection = vi.fn(async () => ({
+    query: vi.fn(async () => [{ 1: 1 }]),
+    release: vi.fn(),
+    destroy: vi.fn(),
+  }));
   const connector = new MariaDBConnector();
   await connector.connect("mariadb://user:pass@localhost:3306/db", undefined, config);
+  pool.getConnection = getConnection;
   return connector;
 }
 
@@ -264,7 +293,12 @@ describe("readonly transaction strategy", () => {
         asMysql,
         undefined,
         0,
-        new Error("Unknown system variable 'version_comment'")
+        // As the server refuses it: its error packet carries a SQLSTATE.
+        Object.assign(new Error("Unknown system variable 'version_comment'"), {
+          code: "ER_UNKNOWN_SYSTEM_VARIABLE",
+          errno: 1193,
+          sqlState: "HY000",
+        })
       );
       const connector = await connectMysql(pool);
       await connector.executeSQL("SELECT 1", { readonly: true });
@@ -449,16 +483,16 @@ describe("readonly transaction strategy", () => {
   });
 
   describe("MySQL query_timeout", () => {
+    const connectionListeners = (pool: ReturnType<typeof makeFakePool>["pool"]): Array<(connection: unknown) => void> =>
+      pool.on.mock.calls.filter(([event]) => event === "connection").map(([, listener]) => listener);
+
     it("sets max_execution_time on every new pool connection", async () => {
       const { pool } = makeFakePool(MYSQL_VERSION, asMysql);
       await connectMysql(pool, { queryTimeoutSeconds: 30 });
 
-      const listener = pool.on.mock.calls.find(([event]) => event === "connection")?.[1];
-      expect(listener).toBeTypeOf("function");
-
-      // mysql2 hands the listener its callback-style connection.
-      const rawConnection = { query: vi.fn() };
-      listener(rawConnection);
+      // mysql2 hands each listener its callback-style connection.
+      const rawConnection = { query: vi.fn(), stream: {} };
+      connectionListeners(pool).forEach((listener) => listener(rawConnection));
       expect(rawConnection.query).toHaveBeenCalledWith(
         "SET SESSION max_execution_time = 30000",
         expect.any(Function)
@@ -472,7 +506,10 @@ describe("readonly transaction strategy", () => {
       const { pool } = makeFakePool(MYSQL_VERSION, asMysql);
       await connectMysql(pool);
 
-      expect(pool.on.mock.calls.some(([event]) => event === "connection")).toBe(false);
+      // A new connection is still reported as logged in, and sent nothing.
+      const rawConnection = { query: vi.fn(), stream: {} };
+      connectionListeners(pool).forEach((listener) => listener(rawConnection));
+      expect(rawConnection.query).not.toHaveBeenCalled();
     });
 
     it("delays the client-side timeout by the grace period", async () => {
@@ -540,10 +577,13 @@ describe("readonly transaction strategy", () => {
       const { pool } = makeFakePool(MARIADB_VERSION, asMariadb);
       await connectMariadb(pool, { queryTimeoutSeconds: 30 });
 
-      // The driver applies queryTimeout as max_statement_time on each connection.
+      // Set on each new connection through initSql, which the driver waits
+      // for. Its queryTimeout option sends the same statement without waiting
+      // and rejects a promise nothing holds when that connection closes first.
       expect(mariadbCreatePool).toHaveBeenCalledWith(
-        expect.objectContaining({ queryTimeout: 30_000 })
+        expect.objectContaining({ initSql: "SET max_statement_time=30" })
       );
+      expect(mariadbCreatePool.mock.calls[0][0]).not.toHaveProperty("queryTimeout");
     });
 
     it("abandons a statement the server did not stop and destroys the connection, skipping rollback", async () => {

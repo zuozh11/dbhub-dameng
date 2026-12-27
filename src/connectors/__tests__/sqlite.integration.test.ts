@@ -42,6 +42,7 @@ class SQLiteIntegrationTest extends IntegrationTestBase<SQLiteTestContainer> {
       supportsStoredProcedures: false, // SQLite doesn't support stored procedures
       beginTransaction: "BEGIN TRANSACTION",
       readonlyWriteError: /readonly/i,
+      connectStall: null,
       valueFormat: {
         // No date or time types: such values are stored as text or numbers.
         expressions: {
@@ -55,6 +56,22 @@ class SQLiteIntegrationTest extends IntegrationTestBase<SQLiteTestContainer> {
           nullDate: null,
         },
       },
+      sessionState: [
+        {
+          state: "a pragma",
+          change: "PRAGMA foreign_keys = ON",
+          read: "SELECT foreign_keys AS v FROM pragma_foreign_keys",
+          changed: "1",
+          leftByWritableTool: true,
+        },
+        {
+          state: "a temporary table",
+          change: "CREATE TEMP TABLE dbhub_session_probe (id INTEGER)",
+          read: "SELECT count(*) AS v FROM sqlite_temp_master WHERE name = 'dbhub_session_probe'",
+          changed: "1",
+          leftByWritableTool: true,
+        },
+      ],
     };
     super(config);
   }

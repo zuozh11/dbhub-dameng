@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { IntegrationTestBase, type TestContainer } from './integration-test-base.js';
+import type { ConnectStallConfig } from './connect-stall.js';
 import { settle, waitFor } from './query-timeout-helpers.js';
 import { CLIENT_QUERY_TIMEOUT_GRACE_MS } from '../../../utils/query-timeout.js';
 import { setApplicationVersion } from '../../../utils/app-identity.js';
@@ -11,7 +12,7 @@ import { bindTool } from '../../../tools/__tests__/helpers.js';
 /** Where the MySQL and MariaDB suites differ in what the shared tests expect. */
 export interface MySQLFamilyTraits {
   /** Passed to createSSLTests: how `sslmode=require` fails on a container without TLS. */
-  ssl?: { requireFailure?: RegExp; requireDeadlineMs?: number };
+  ssl?: { requireFailure?: RegExp };
   /** A utf8mb4 collation the server has that is not the driver's default for the charset. */
   collation: string;
   /** How `query_timeout` shows up on this server and in this driver. */
@@ -68,8 +69,10 @@ export async function expectProgramNameAttribute(
 export abstract class MySQLFamilyIntegrationTest<
   TContainer extends TestContainer,
 > extends IntegrationTestBase<TContainer> {
-  constructor() {
+  /** `connectStall`: where this driver's connect is cut off (see connect-stall.ts). */
+  constructor(connectStall: ConnectStallConfig) {
     super({
+      connectStall,
       expectedSchemas: ['testdb'],
       expectedTables: ['users', 'orders', 'products'],
       supportsStoredProcedures: false, // Disabled due to container privilege restrictions
@@ -94,6 +97,41 @@ export abstract class MySQLFamilyIntegrationTest<
           timestampMicros: 'an ISO 8601 instant with milliseconds only',
         },
       },
+      sessionState: [
+        {
+          state: 'the default database',
+          change: 'USE information_schema',
+          read: 'SELECT DATABASE() AS v',
+          changed: 'information_schema',
+          leftByWritableTool: true,
+        },
+        {
+          state: 'a session variable',
+          change: 'SET SESSION group_concat_max_len = 4',
+          read: 'SELECT @@SESSION.group_concat_max_len AS v',
+          changed: '4',
+          leftByWritableTool: true,
+        },
+        // A SELECT can assign these two, and a READ ONLY transaction lets it.
+        // Refusing `:=` would also refuse the `@row := @row + 1` numbering
+        // that queries written for servers without window functions rely on.
+        {
+          state: 'a user variable',
+          change: 'SELECT @dbhub_session_probe := 42',
+          read: 'SELECT @dbhub_session_probe AS v',
+          changed: '42',
+          leftByWritableTool: true,
+          knownGap: 'a SELECT can assign one with :=',
+        },
+        {
+          state: 'the value of LAST_INSERT_ID()',
+          change: 'SELECT LAST_INSERT_ID(42)',
+          read: 'SELECT LAST_INSERT_ID() AS v',
+          changed: '42',
+          leftByWritableTool: true,
+          knownGap: 'LAST_INSERT_ID(n) sets it from a SELECT',
+        },
+      ],
     });
   }
 
@@ -196,6 +234,18 @@ export abstract class MySQLFamilyIntegrationTest<
 
       it('should report the DSN-configured database as the default schema', async () => {
         expect(await this.connector.getDefaultSchema!()).toBe('testdb');
+      });
+
+      it('should report no comment for a view', async () => {
+        await this.connector.executeSQL(
+          'CREATE OR REPLACE VIEW adult_users AS SELECT name FROM users WHERE age >= 18',
+          {}
+        );
+        try {
+          expect(await this.connector.getTableComment!('adult_users', 'testdb')).toBeNull();
+        } finally {
+          await this.connector.executeSQL('DROP VIEW adult_users', {});
+        }
       });
 
       it('should report connection pool state and buffer cache hit ratio via getHealthCheck', async () => {

@@ -37,6 +37,13 @@ class OracleIntegrationTest extends IntegrationTestBase<OracleTestContainer> {
       supportsComments: true,
       // A READ ONLY transaction makes the server itself reject DML.
       readonlyWriteError: /ORA-01456/,
+      // TNS is binary: cut after the client's connect packet, which the
+      // listener has accepted. The login that follows is where node-oracledb
+      // (Thin mode) leaves its connection open: `connectTimeout` ends at the
+      // listener's accept, nothing times the login, and the connection being
+      // created is held by the pool's background task, which pool.close()
+      // does not reach. The connect still fails in time, on the manager's limit.
+      connectStall: { type: 'oracle', stallAt: [1], leavesOpenAt: [1], initScript: 'SELECT 1 FROM dual' },
       valueFormat: {
         expressions: {
           // No date-only type: DATE carries a time of day, and is covered with
@@ -56,6 +63,22 @@ class OracleIntegrationTest extends IntegrationTestBase<OracleTestContainer> {
           instant: 'an ISO 8601 instant in UTC, without the stored offset',
         },
       },
+      sessionState: [
+        {
+          state: 'the current schema',
+          change: 'ALTER SESSION SET CURRENT_SCHEMA = SYSTEM',
+          read: "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS v FROM dual",
+          changed: 'SYSTEM',
+          leftByWritableTool: true,
+        },
+        {
+          state: 'a session parameter',
+          change: "ALTER SESSION SET NLS_DATE_FORMAT = 'YYYY'",
+          read: "SELECT value AS v FROM nls_session_parameters WHERE parameter = 'NLS_DATE_FORMAT'",
+          changed: 'YYYY',
+          leftByWritableTool: true,
+        },
+      ],
     };
     super(config);
   }
@@ -210,6 +233,25 @@ describe('Oracle Connector Integration Tests', () => {
 
     it('reports the connected user as the default schema', async () => {
       expect(await oracleTest.connector.getDefaultSchema!()).toBe('TEST');
+    });
+  });
+
+  describe('Oracle-specific: indexes', () => {
+    it('names function-based and DESC index keys by what they index, and virtual-column keys by the column', async () => {
+      await oracleTest.connector.executeSQL(
+        'CREATE TABLE index_probe (a NUMBER, b VARCHAR2(20), v NUMBER GENERATED ALWAYS AS (a * 2) VIRTUAL)',
+        {}
+      );
+      await oracleTest.connector.executeSQL('CREATE INDEX idx_probe_upper_b ON index_probe (UPPER(b))', {});
+      await oracleTest.connector.executeSQL('CREATE INDEX idx_probe_a_b ON index_probe (a, b DESC)', {});
+      await oracleTest.connector.executeSQL('CREATE INDEX idx_probe_v ON index_probe (v)', {});
+
+      const indexes = await oracleTest.connector.getTableIndexes('index_probe');
+      expect(Object.fromEntries(indexes.map((i) => [i.index_name, i.column_names]))).toEqual({
+        IDX_PROBE_UPPER_B: ['UPPER("B")'],
+        IDX_PROBE_A_B: ['A', 'B'],
+        IDX_PROBE_V: ['V'],
+      });
     });
   });
 

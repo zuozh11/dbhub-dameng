@@ -129,6 +129,15 @@ describe("MongoDB Extended JSON", () => {
       expect(decoded.thirtyOne.toISOString()).toBe("2026-01-01T04:00:00.000Z");
     });
 
+    it("decodes both ends of the $timestamp range", () => {
+      const decoded = decodeCommand({
+        find: "c",
+        filter: { a: { $timestamp: { t: 0, i: 0 } }, b: { $timestamp: { t: 4294967295, i: 4294967295 } } },
+      }).filter as Record<string, any>;
+      expect([decoded.a.t, decoded.a.i]).toEqual([0, 0]);
+      expect([decoded.b.t, decoded.b.i]).toEqual([4294967295, 4294967295]);
+    });
+
     it("decodes a binary value of several megabytes", () => {
       // A regular expression with a repeated group overflows the stack here
       const base64 = Buffer.alloc(4 * 1024 * 1024, 4).toString("base64");
@@ -268,6 +277,37 @@ describe("MongoDB Extended JSON", () => {
       });
     });
 
+    it("keeps an Int64 exact inside a reference, which bson reads as a DBRef", () => {
+      const stored = {
+        big: { $ref: "users", $id: Long.fromString("9007199254740993") },
+        zero: { $ref: "users", $id: Long.fromNumber(0) },
+        compound: { $ref: "users", $id: { region: "eu", n: Long.fromString("9007199254740993") } },
+        extra: { $ref: "users", $id: new ObjectId("65f0c0ffee0000000000abcd"), $db: "crm", tenant: Long.fromString("9007199254740993") },
+        emptyDb: { $ref: "users", $id: 1, $db: "" },
+      };
+      const read = BSON.deserialize(BSON.serialize(stored), { useBigInt64: true });
+      expect(read.big).toBeInstanceOf(BSON.DBRef);
+      const written = serializeDocument(read);
+      expect(written).toEqual({
+        big: { $ref: "users", $id: { $numberLong: "9007199254740993" } },
+        zero: { $ref: "users", $id: 0 },
+        compound: { $ref: "users", $id: { region: "eu", n: { $numberLong: "9007199254740993" } } },
+        extra: { $ref: "users", $id: { $oid: "65f0c0ffee0000000000abcd" }, $db: "crm", tenant: { $numberLong: "9007199254740993" } },
+        emptyDb: { $ref: "users", $id: 1, $db: "" },
+      });
+      // MongoDB compares documents field by field, in order
+      expect(Object.keys(written.extra)).toEqual(["$ref", "$id", "$db", "tenant"]);
+    });
+
+    it("keeps an Int64 exact inside the scope of a Code", () => {
+      const stored = { js: new BSON.Code("f", { n: Long.fromString("9007199254740993"), in: [Long.fromNumber(5)] }), plain: new BSON.Code("g") };
+      const read = BSON.deserialize(BSON.serialize(stored), { useBigInt64: true });
+      expect(serializeDocument(read)).toEqual({
+        js: { $code: "f", $scope: { n: { $numberLong: "9007199254740993" }, in: [5] } },
+        plain: { $code: "g" },
+      });
+    });
+
     it("keeps a Timestamp, which extends Long, as a $timestamp", () => {
       expect(serializeDocument({ ts: new Timestamp({ t: 1700000000, i: 2 }), in: [new Timestamp({ t: 1, i: 2 })] })).toEqual({
         ts: { $timestamp: { t: 1700000000, i: 2 } },
@@ -302,6 +342,40 @@ describe("MongoDB Extended JSON", () => {
         ["sub", "object | null", "YES"],
         ["sub.x", "double", "YES"],
       ]);
+    });
+
+    it("lists a reference as the object it is stored as, with its fields", () => {
+      const stored = {
+        owner: { $ref: "users", $id: new ObjectId(), $db: "crm", tenant: new Int32(5) },
+        watchers: [{ $ref: "users", $id: Long.fromNumber(1) }],
+      };
+      const read = BSON.deserialize(BSON.serialize(stored), { promoteValues: false });
+      expect(read.owner).toBeInstanceOf(BSON.DBRef);
+      const types = Object.fromEntries(inferFields([read]).map((field) => [field.column_name, field.data_type]));
+      expect(types).toEqual({
+        owner: "object",
+        "owner.$ref": "string",
+        "owner.$id": "objectId",
+        "owner.$db": "string",
+        "owner.tenant": "int",
+        watchers: "array<object>",
+        "watchers.$ref": "string",
+        "watchers.$id": "long",
+      });
+    });
+
+    it.each<[string, unknown, string]>([
+      ["a GeoJSON line", [[1.5, 2.5], [3.5, 4.5]], "array<array<double>>"],
+      ["a GeoJSON polygon", [[[0.5, 0.5], [1.5, 0.5], [0.5, 0.5]]], "array<array<array<double>>>"],
+      ["an array beside its elements' types", [1, "a", [true]], "array<int | string | array<bool>>"],
+      ["empty inner arrays", [[], []], "array<array>"],
+    ])("keeps the element types of nested arrays apart: %s", (_label, value, type) => {
+      expect(inferFields([{ value }])[0].data_type).toBe(type);
+    });
+
+    it("tells a Code with a scope from one without", () => {
+      const fields = inferFields([{ plain: new BSON.Code("f"), scoped: new BSON.Code("f", { n: 1 }) }]);
+      expect(fields.map((field) => field.data_type)).toEqual(["javascript", "javascriptWithScope"]);
     });
 
     it("returns nothing for an empty sample", () => {

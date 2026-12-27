@@ -26,6 +26,7 @@ import {
 } from "../../utils/sql-parser.js";
 import { isReadOnlySQL } from "../../utils/allowed-keywords.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
+import { DEFAULT_CONNECTION_TIMEOUT_SECONDS } from "../../utils/connect-timeout.js";
 import { expandHomeDir } from "../../utils/home-dir.js";
 import { resolveOracleThick } from "../../config/env.js";
 
@@ -170,9 +171,10 @@ export class OracleDSNParser implements DSNParser {
         poolMax: config?.poolMaxConnections ?? 4,
         poolIncrement: 1,
       };
-      if (config?.connectionTimeoutSeconds !== undefined) {
-        pool.connectTimeout = config.connectionTimeoutSeconds;
-      }
+      // Always set: node-oracledb's own default limits only the TCP connect,
+      // so a listener that accepted the connection and never answered held
+      // the connect for good.
+      pool.connectTimeout = config?.connectionTimeoutSeconds ?? DEFAULT_CONNECTION_TIMEOUT_SECONDS;
       if (useTls) {
         // An explicit DN is only meaningful when it is checked, whatever the sslmode.
         pool.sslServerDNMatch = sslmode === "verify-full" || sslServerCertDN !== undefined;
@@ -277,6 +279,8 @@ export class OracleConnector implements Connector {
       this.defaultSchema = rows[0]?.SCHEMA_NAME ?? OracleConnector.foldIdentifier(parsed.pool.user ?? "");
 
       if (initScript) {
+        // Logged in and answering: from here the time is the script's own.
+        config?.onInitScriptStart?.();
         await this.executeSQL(initScript, {});
       }
     } catch (error) {
@@ -576,16 +580,27 @@ export class OracleConnector implements Connector {
         UNIQUENESS: string;
         IS_PRIMARY: number;
         COLUMN_NAME: string;
+        COLUMN_EXPRESSION: string | null;
       }>(
         { module: "search_objects", action: "getTableIndexes" },
         `SELECT i.index_name,
                 i.uniqueness,
                 CASE WHEN pk.constraint_name IS NOT NULL THEN 1 ELSE 0 END AS is_primary,
-                ic.column_name
+                ic.column_name,
+                ie.column_expression
          FROM all_indexes i
          JOIN all_ind_columns ic
            ON ic.index_owner = i.owner
           AND ic.index_name = i.index_name
+         LEFT JOIN all_tab_cols tc
+           ON tc.owner = ic.table_owner
+          AND tc.table_name = ic.table_name
+          AND tc.column_name = ic.column_name
+         LEFT JOIN all_ind_expressions ie
+           ON ie.index_owner = ic.index_owner
+          AND ie.index_name = ic.index_name
+          AND ie.column_position = ic.column_position
+          AND tc.user_generated = 'NO'
          LEFT JOIN all_constraints pk
            ON pk.owner = i.table_owner
           AND pk.table_name = i.table_name
@@ -600,13 +615,30 @@ export class OracleConnector implements Connector {
 
       return groupIndexColumns(rows, (row) => ({
         indexName: row.INDEX_NAME,
-        columnName: row.COLUMN_NAME,
+        columnName: OracleConnector.indexKeyName(row.COLUMN_NAME, row.COLUMN_EXPRESSION),
         isUnique: row.UNIQUENESS === "UNIQUE",
         isPrimary: Number(row.IS_PRIMARY) === 1,
       }));
     } catch (error) {
       throw new Error(`Failed to get indexes for table ${tableName}: ${(error as Error).message}`);
     }
+  }
+
+  /**
+   * The name to report for one key of an index. Oracle stores a
+   * function-based key, and a DESC key, on a hidden virtual column, so
+   * ALL_IND_COLUMNS names it SYS_NC00005$ and the key itself is in
+   * ALL_IND_EXPRESSIONS. A DESC key on a plain column reads back as the
+   * quoted column ("NAME"); report that as the column name. An index on a
+   * user-defined virtual column has an expression row too, so the query
+   * only takes the expression when the key column is one Oracle generated.
+   */
+  private static indexKeyName(columnName: string, expression: string | null): string {
+    const text = expression?.trim();
+    if (!text) {
+      return columnName;
+    }
+    return /^"([^"]+)"$/.exec(text)?.[1] ?? text;
   }
 
   async getTableComment(tableName: string, schema?: string): Promise<string | null> {

@@ -45,6 +45,7 @@ class DuckDBIntegrationTest extends IntegrationTestBase<DuckDBTestFile> {
       supportsComments: true,
       beginTransaction: "BEGIN TRANSACTION",
       readonlyWriteError: /read-only mode/i,
+      connectStall: null,
       valueFormat: {
         expressions: {
           date: "DATE '2024-03-01'",
@@ -57,6 +58,29 @@ class DuckDBIntegrationTest extends IntegrationTestBase<DuckDBTestFile> {
           nullDate: "NULL::DATE",
         },
       },
+      sessionState: [
+        {
+          state: "a setting",
+          change: "SET default_null_order = 'NULLS_FIRST'",
+          read: "SELECT current_setting('default_null_order') AS v",
+          changed: "NULLS_FIRST",
+          leftByWritableTool: true,
+        },
+        {
+          state: "a variable",
+          change: "SET VARIABLE dbhub_session_probe = 42",
+          read: "SELECT getvariable('dbhub_session_probe') AS v",
+          changed: "42",
+          leftByWritableTool: true,
+        },
+        {
+          state: "a temporary table",
+          change: "CREATE TEMP TABLE dbhub_session_probe (id INTEGER)",
+          read: "SELECT count(*) AS v FROM duckdb_tables() WHERE table_name = 'dbhub_session_probe'",
+          changed: "1",
+          leftByWritableTool: true,
+        },
+      ],
     };
     super(config);
   }
@@ -111,6 +135,7 @@ const duckdbTest = new DuckDBIntegrationTest();
 describe("DuckDB Connector Integration Tests", () => {
   duckdbTest.registerLifecycle();
   duckdbTest.createCommonTests();
+  duckdbTest.createRandomSeedTest();
   // No createOffsetCountLimitTests: DuckDB has no MySQL-style `LIMIT offset, count`.
 
   describe("DuckDB-specific features", () => {
@@ -188,6 +213,62 @@ describe("DuckDB Connector Integration Tests", () => {
       }
     });
 
+    it("returns an INTERVAL as DuckDB's text, nested ones included", async () => {
+      const manager = new ConnectorManager();
+      await startConfig(manager, { sources: [{ id: "duck", type: "duckdb", dsn: "duckdb:///:memory:" }] });
+      try {
+        const response = await liveToolHandler("duck", "execute_sql")(
+          {
+            sql: `SELECT INTERVAL '1 day 2 hours' AS span, INTERVAL '1 year 2 months' AS months,
+              INTERVAL '0 seconds' AS zero, NULL::INTERVAL AS missing, [INTERVAL '90 minutes', NULL] AS list,
+              {'k': INTERVAL '-3 days'} AS struct`,
+          },
+          null
+        );
+        expect(JSON.parse(response.content[0].text).data.statements[0].rows).toEqual([
+          {
+            span: "1 day 02:00:00",
+            months: "1 year 2 months",
+            zero: "00:00:00",
+            missing: null,
+            list: ["01:30:00", null],
+            struct: { k: "-3 days" },
+          },
+        ]);
+      } finally {
+        await manager.disconnect();
+      }
+    });
+
+    it("returns a FLOAT without the digits of its 64-bit form, nested ones included", async () => {
+      const c = await open("duckdb:///:memory:");
+      const result = await c.executeSQL(
+        `SELECT 0.1::FLOAT AS tenth, 19.99::FLOAT AS price, -1234.5678::FLOAT AS negative, 16777216::FLOAT AS whole,
+           1e30::FLOAT AS large, 1e-45::FLOAT AS smallest, 'nan'::FLOAT AS nan, NULL::FLOAT AS missing,
+           [0.1::FLOAT, NULL] AS list, {'k': 0.7::FLOAT} AS struct, 0.1::FLOAT::DOUBLE AS wide,
+           [0.1::FLOAT, NULL]::VARIANT AS variant_list,
+           {'f': 0.1::FLOAT, 'd': 0.1::FLOAT::DOUBLE, 'm': MAP {'k': 0.7::FLOAT}}::VARIANT AS variant_struct`,
+        {}
+      );
+      expect(result.resultSets[0].rows).toEqual([
+        {
+          tenth: 0.1,
+          price: 19.99,
+          negative: -1234.5677,
+          whole: 16777216,
+          large: 1e30,
+          smallest: 1e-45,
+          nan: "NaN",
+          missing: null,
+          list: [0.1, null],
+          struct: { k: 0.7 },
+          wide: 0.10000000149011612,
+          variant_list: [0.1, null],
+          variant_struct: { f: 0.1, d: 0.10000000149011612, m: [{ key: "k", value: 0.7 }] },
+        },
+      ]);
+    });
+
     it("binds positional parameters", async () => {
       const c = await open("duckdb:///:memory:");
       const result = await c.executeSQL("SELECT ? + 1 AS v, ? AS s", {}, [41, "x"]);
@@ -260,6 +341,20 @@ describe("DuckDB Connector Integration Tests", () => {
       expect(await c.getSchemas()).toEqual(["main", "s2"]);
       expect(await c.getTables()).toEqual(["top_t"]);
       expect(await c.getTables("s2")).toEqual(["inner_t"]);
+    });
+
+    it("returns the comment of a view", async () => {
+      const connector = await open("duckdb:///:memory:");
+      await connector.executeSQL(
+        `CREATE SCHEMA app;
+         CREATE VIEW app.adults AS SELECT 1 AS id;
+         COMMENT ON VIEW app.adults IS 'Users aged 18 or older';
+         CREATE VIEW app.minors AS SELECT 2 AS id;`,
+        {}
+      );
+      expect(await connector.getTableComment("adults", "app")).toBe("Users aged 18 or older");
+      expect(await connector.getTableComment("minors", "app")).toBeNull();
+      expect(await connector.getTableComment("adults", "main")).toBeNull();
     });
 
     it("searches every schema of the database when none is given", async () => {

@@ -53,6 +53,7 @@
           "docs/config/toml",
           "docs/config/hot-reload",
           "docs/config/read-only-mode",
+          "docs/config/access-control",
           "docs/config/query-attribution",
           "docs/config/debug"
         ]
@@ -63,6 +64,7 @@
         "searchable": true,
         "pages": [
           "blog",
+          "blog/dbhub-2-8-0",
           "blog/dbhub-2-7-0",
           "blog/dbhub-2-6-0",
           "blog/dbhub-2-4-0",

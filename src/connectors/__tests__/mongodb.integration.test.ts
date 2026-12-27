@@ -9,6 +9,7 @@ import { liveToolHandler, startConfig } from "../../__fixtures__/helpers.js";
 import { getToolsForSource } from "../../utils/tool-metadata.js";
 import { requestStore } from "../../requests/index.js";
 import { MONGODB_COMMAND_CLASSES } from "../../utils/mongodb-command-policy.js";
+import { describeConnectStall } from "./shared/connect-stall.js";
 
 /**
  * The shared integration-test-base builds its fixtures in SQL, so this suite
@@ -594,6 +595,53 @@ describe("MongoDB connector", () => {
       expect(types).toMatchObject({ ts: "timestamp", dotAll: "regex" });
     });
 
+    it("round-trips a reference with an Int64 id, and the largest timestamp", async () => {
+      const document = {
+        _id: "reference",
+        owner: { $ref: "users", $id: { $numberLong: "9007199254740993" }, $db: "crm", tenant: { $numberLong: "9007199254740993" } },
+        // An Int64 of 0 was left as a bigint, which failed the whole read
+        none: { $ref: "users", $id: { $numberLong: "0" } },
+        end: { $timestamp: { t: 4294967295, i: 4294967295 } },
+      };
+      expect(await run("rw", { insert: "values", documents: [document] })).toMatchObject({ success: true });
+
+      const read = await run("rw", { find: "values", filter: { _id: "reference" } });
+      expect(read.data.rows).toEqual([{ ...document, none: { $ref: "users", $id: 0 } }]);
+
+      for (const field of ["owner", "none", "end"] as const) {
+        const found = await run("rw", { count: "values", query: { _id: "reference", [field]: read.data.rows[0][field] } });
+        expect(found.data.rows, field).toEqual([{ n: 1 }]);
+      }
+    });
+
+    it("names field types so that $type finds them, in a reference and in nested arrays", async () => {
+      const document = {
+        _id: "shape",
+        owner: { $ref: "users", $id: { $oid: "65f0c0ffee0000000000abcd" } },
+        line: { type: "LineString", coordinates: [[1.5, 2.5], [3.5, 4.5]] },
+      };
+      expect(await run("rw", { insert: "shapes", documents: [document] })).toMatchObject({ success: true });
+
+      const columns = await manager.getConnector("rw").getTableSchema("shapes", "shop");
+      const types = Object.fromEntries(columns.map((column) => [column.column_name, column.data_type]));
+      expect(types).toEqual({
+        _id: "string",
+        owner: "object",
+        "owner.$ref": "string",
+        "owner.$id": "objectId",
+        line: "object",
+        "line.type": "string",
+        "line.coordinates": "array<array<double>>",
+      });
+      for (const [field, type] of Object.entries({ ...types, "line.coordinates": "array" })) {
+        const found = await run("rw", { count: "shapes", query: { [field]: { $type: type } } });
+        expect(found.data.rows, field).toEqual([{ n: 1 }]);
+      }
+      // No number sits in the outer array itself
+      const numbers = await run("rw", { count: "shapes", query: { "line.coordinates": { $type: "double" } } });
+      expect(numbers.data.rows).toEqual([{ n: 0 }]);
+    });
+
     it.each([
       ["one past the largest Int64", "9223372036854775808"],
       ["one past the smallest Int64", "-9223372036854775809"],
@@ -854,6 +902,14 @@ describe("MongoDB connector", () => {
       ]);
       await seed.db("shop").collection("trace").drop();
     });
+  });
+
+  // Cut at the command connect() sends to prove the deployment answers. The
+  // driver has no timer on it, so this one ends at the manager's limit.
+  describeConnectStall({
+    config: { type: "mongodb", stallAt: ["ping"] },
+    dsn: () => dsnFor("shop"),
+    createConnector: () => new MongoDBConnector(),
   });
 
   describe("connection", () => {

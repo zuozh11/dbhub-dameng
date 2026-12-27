@@ -1,5 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, it, expect, vi, beforeEach } from "vitest";
+import { fakeMysqlProbe } from "./shared/fake-mysql-probe.js";
 
 /**
  * A comment after the last `;` must not count as a statement.
@@ -30,7 +31,11 @@ let serverAnswer: ((okPacket: object, column: object) => unknown[]) | undefined;
 function fakePool(version: string, okPacket: object, column: object) {
   const conn = {
     threadId: 1,
-    query: vi.fn(async (options: { sql: string }) => {
+    query: vi.fn(async (options: { sql: string } | string) => {
+      // MariaDB's connect() runs its first query here, as a plain string.
+      if (typeof options === "string") {
+        return [{ 1: 1 }];
+      }
       sent.push(options.sql);
       return serverAnswer ? serverAnswer(okPacket, column) : answer(options.sql, okPacket, column);
     }),
@@ -56,7 +61,13 @@ const mariadbPool = fakePool(
 );
 
 vi.mock("mysql2/promise", () => ({ default: { createPool: () => mysqlPool } }));
-vi.mock("mariadb", () => ({ createPool: () => mariadbPool }));
+// The one connection connect() opens and closes before it creates the pool.
+vi.mock("mysql2", () => ({ default: { createConnection: () => fakeMysqlProbe() } }));
+vi.mock("mariadb", () => ({
+  createPool: () => mariadbPool,
+  // The one connection connect() opens and closes before it creates the pool.
+  createConnection: async () => ({ query: async () => [{ 1: 1 }], end: async () => undefined }),
+}));
 
 const { MySQLConnector } = await import("../mysql/index.js");
 const { MariaDBConnector } = await import("../mariadb/index.js");

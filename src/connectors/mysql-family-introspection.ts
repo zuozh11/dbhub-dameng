@@ -46,13 +46,14 @@ export async function getTables(query: MySQLFamilyQuery, schema?: string): Promi
 
     const queryParams = schema ? [schema] : [];
 
-    // Get all tables from the specified schema or current database (excludes views)
+    // Get all tables from the specified schema or current database (excludes views).
+    // MariaDB reports a table created WITH SYSTEM VERSIONING as 'SYSTEM VERSIONED'.
     const rows = await query(
       `
       SELECT TABLE_NAME
       FROM INFORMATION_SCHEMA.TABLES
       ${schemaClause}
-      AND TABLE_TYPE = 'BASE TABLE'
+      AND TABLE_TYPE IN ('BASE TABLE', 'SYSTEM VERSIONED')
       ORDER BY TABLE_NAME
     `,
       queryParams
@@ -169,7 +170,7 @@ export async function getTableComment(query: MySQLFamilyQuery, tableName: string
 
     const rows = await query(
       `
-      SELECT TABLE_COMMENT
+      SELECT TABLE_TYPE, TABLE_COMMENT
       FROM INFORMATION_SCHEMA.TABLES
       ${schemaClause}
       AND TABLE_NAME = ?
@@ -178,7 +179,10 @@ export async function getTableComment(query: MySQLFamilyQuery, tableName: string
     );
 
     if (rows.length > 0) {
-      return rows[0].TABLE_COMMENT || null;
+      const { TABLE_TYPE: type, TABLE_COMMENT: comment } = rows[0];
+      // Views have no comment of their own: the server fills in the word 'VIEW'.
+      // Any other text is kept, such as MySQL's reason why a view is invalid.
+      return type === "VIEW" && comment === "VIEW" ? null : comment || null;
     }
     return null;
   } catch (error) {

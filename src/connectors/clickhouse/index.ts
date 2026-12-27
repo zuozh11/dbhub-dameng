@@ -26,10 +26,11 @@ import { computeHitRatioPct } from "../health-check-utils.js";
 import { APPLICATION_NAME, getApplicationName } from "../../utils/app-identity.js";
 import { SafeURL, bracketIPv6, rawQueryParamValues } from "../../utils/safe-url.js";
 import { obfuscateDSNPassword, getDefaultPortForType } from "../../utils/dsn-obfuscate.js";
-import { splitSQLStatements, stripCommentsAndStrings } from "../../utils/sql-parser.js";
+import { dropCommentOnlyStatements, splitSQLStatements, stripCommentsAndStrings } from "../../utils/sql-parser.js";
 import { objectRows } from "../../utils/result-columns.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { ClientQueryTimeoutError, clientQueryTimeoutMs } from "../../utils/query-timeout.js";
+import { DEFAULT_CONNECTION_TIMEOUT_SECONDS } from "../../utils/connect-timeout.js";
 import { toClickHouseSettings } from "../../utils/session-settings.js";
 
 /** `disable` is plain HTTP; `require` is HTTPS without certificate checks; `verify-full` checks chain and host name. */
@@ -480,7 +481,12 @@ export class ClickHouseConnector implements Connector {
 
       // Smoke test, sent without any setting: whether this user may change
       // settings is one of the things it finds out.
-      const probe = await this.probe(config?.connectionTimeoutSeconds);
+      // Always limited: the client's request timeout is off (queries have
+      // their own limits), so without one a server that never answered held
+      // the connect for good.
+      const probe = await this.probe(
+        config?.connectionTimeoutSeconds ?? DEFAULT_CONNECTION_TIMEOUT_SECONDS
+      );
       this.defaultDatabase = probe.database || parsed.database;
       this.userReadonly = probe.readonly;
 
@@ -541,6 +547,8 @@ export class ClickHouseConnector implements Connector {
       }
 
       if (initScript) {
+        // The server has answered every check: from here the time is the script's own.
+        config?.onInitScriptStart?.();
         await this.executeSQL(initScript, {});
       }
     } catch (error) {
@@ -1009,7 +1017,7 @@ export class ClickHouseConnector implements Connector {
    */
   async executeSQL(sql: string, options: ExecuteOptions, parameters?: any[]): Promise<SQLResult> {
     const client = this.requireClient();
-    const statements = splitSQLStatements(sql, "clickhouse");
+    const statements = dropCommentOnlyStatements(splitSQLStatements(sql, "clickhouse"), "clickhouse");
     // Under `readonly = 1` the server refuses a statement that changes
     // settings. A user whose own profile is `readonly = 2` cannot be sent that
     // setting and may change others, so the same refusal is made here: without

@@ -37,12 +37,47 @@ import {
   rotatingPemClient,
 } from "./ssl-pems.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
+import { DEFAULT_CONNECTION_TIMEOUT_SECONDS } from "../../utils/connect-timeout.js";
 import {
   CANCEL_QUERY_TIMEOUT_MS,
   clientQueryTimeoutMs,
   isClientSideTimeout,
 } from "../../utils/query-timeout.js";
 import { buildPostgresSessionOptions } from "../../utils/session-settings.js";
+
+/**
+ * A client class that gives each new connection the default time to connect,
+ * for a source that sets no `connection_timeout`. pg has no limit of its own,
+ * so a server that accepted the connection and never answered held the
+ * connect, and its socket, for good.
+ *
+ * Set on the client, not as the pool's `connectionTimeoutMillis`: the pool
+ * uses that same option for how long a query waits for a free connection,
+ * and that wait stays without a limit unless `connection_timeout` is set.
+ *
+ * The pool hands each client its own options, where it keeps `password` as a
+ * property that is not enumerable. The copy is made by descriptor so that it
+ * keeps it; a spread would drop the password.
+ */
+function withDefaultConnectTimeout(Base: typeof pg.Client): typeof pg.Client {
+  return class extends Base {
+    constructor(config?: string | pg.ClientConfig) {
+      super(
+        typeof config === "object"
+          ? Object.defineProperties({} as pg.ClientConfig, {
+              ...Object.getOwnPropertyDescriptors(config),
+              connectionTimeoutMillis: {
+                value: DEFAULT_CONNECTION_TIMEOUT_SECONDS * 1000,
+                enumerable: true,
+                writable: true,
+                configurable: true,
+              },
+            })
+          : config
+      );
+    }
+  };
+}
 
 /**
  * PostgreSQL DSN Parser
@@ -196,6 +231,10 @@ class PostgresDSNParser implements DSNParser {
       if (connectionTimeoutSeconds !== undefined) {
         // pg library expects timeout in milliseconds
         poolConfig.connectionTimeoutMillis = connectionTimeoutSeconds * 1000;
+      } else {
+        poolConfig.Client = withDefaultConnectTimeout(
+          (poolConfig.Client as typeof pg.Client | undefined) ?? pg.Client
+        ) as unknown as pg.PoolConfig["Client"];
       }
 
       // Apply the configured limit on the server so a timed-out statement does
@@ -354,6 +393,9 @@ export class PostgresConnector implements Connector {
         SELECT schema_name
         FROM information_schema.schemata
         WHERE schema_name NOT IN ('pg_catalog', 'information_schema', 'pg_toast')
+          -- Every backend that has used a temporary table leaves a pg_temp_N /
+          -- pg_toast_temp_N pair behind; they are never dropped.
+          AND schema_name !~ '^pg_(toast_)?temp_[0-9]+$'
         ORDER BY schema_name
       `);
 
@@ -512,9 +554,22 @@ export class PostgresConnector implements Connector {
       // Use the configured default schema (from search_path config, defaults to 'public')
       const schemaToUse = schema || this.defaultSchema;
 
+      // Autovacuum never analyzes a partitioned table itself, only its
+      // partitions, so the parent's reltuples stays -1 unless someone runs
+      // ANALYZE on it by hand. Add up the leaf partitions instead, walking
+      // pg_inherits rather than pg_partition_tree(), which needs PostgreSQL 12.
       const result = await client.query(
         `
-        SELECT c.reltuples::bigint as count
+        SELECT (CASE WHEN c.relkind = 'p' THEN (
+            WITH RECURSIVE tree AS (
+              SELECT c.oid
+              UNION ALL
+              SELECT i.inhrelid FROM pg_inherits i JOIN tree t ON i.inhparent = t.oid
+            )
+            SELECT sum(p.reltuples::float8) FILTER (WHERE p.reltuples >= 0)
+            FROM tree JOIN pg_class p ON p.oid = tree.oid
+            WHERE p.relkind <> 'p'
+          ) ELSE c.reltuples END)::bigint as count
         FROM pg_class c
         JOIN pg_namespace n ON n.oid = c.relnamespace
         WHERE c.relname = $1
@@ -524,7 +579,7 @@ export class PostgresConnector implements Connector {
         [tableName, schemaToUse]
       );
 
-      if (result.rows.length > 0) {
+      if (result.rows.length > 0 && result.rows[0].count !== null) {
         const count = Number(result.rows[0].count);
         return count >= 0 ? count : null;
       }

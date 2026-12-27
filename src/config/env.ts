@@ -319,13 +319,19 @@ export function resolveTransport(): { type: "stdio" | "http"; source: string } {
 
   // 1. Check command line arguments first (highest priority)
   if (args.transport) {
-    const type = args.transport === "http" ? "http" : "stdio";
+    // A bare --transport parses as "true", so it is rejected here too
+    const type = args.transport.trim().toLowerCase();
+    if (type !== "stdio" && type !== "http") {
+      console.error(`ERROR: Invalid --transport value "${args.transport}". Use "stdio" or "http".`);
+      process.exit(1);
+    }
     return { type, source: "command line argument" };
   }
 
-  // 2. Check environment variables
+  // 2. Check environment variables. Unrecognized values fall back to stdio:
+  //    TRANSPORT is a generic name that may be set for some other program.
   if (process.env.TRANSPORT) {
-    const type = process.env.TRANSPORT === "http" ? "http" : "stdio";
+    const type = process.env.TRANSPORT.trim().toLowerCase() === "http" ? "http" : "stdio";
     return { type, source: "environment variable" };
   }
 
@@ -774,6 +780,8 @@ export function resolveSSHConfig(): { config: SSHTunnelConfig; source: string } 
 export async function resolveSourceConfigs(): Promise<{
   sources: SourceConfig[];
   tools?: import("../types/config.js").ToolConfig[];
+  /** The file's access sections, when it has principals. A DSN has none. */
+  access?: import("../types/config.js").AccessConfig;
   source: string;
   configPath?: string;
 } | null> {
