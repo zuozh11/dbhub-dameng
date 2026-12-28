@@ -14,8 +14,11 @@ import type { SqlConnectorType } from "../../connectors/interface.js";
  */
 type CapAndProbeCase = [name: string, sql: string, capped: string, probed: string | null];
 
-const probeResult = (sql: string, probed: string | null) =>
-  probed === null ? { sql, probeApplied: false } : { sql: probed, probeApplied: true };
+const probeResult = (sql: string, probed: string | null) => {
+  if (probed === null) return { sql, probeApplied: false };
+  const wrapped = probed.includes(") AS subq LIMIT ");
+  return { sql: probed, probeApplied: true, ...(wrapped && { wrapped }) };
+};
 
 describe("SQLRowLimiter", () => {
   describe("LIMIT detection - edge cases with comments and strings", () => {
@@ -410,6 +413,30 @@ describe("SQLRowLimiter", () => {
       }
     });
 
+    // INSERT() and TRUNCATE() are functions, and FOR UPDATE is a lock.
+    it.each([
+      ["WITH c AS (SELECT 1 n) SELECT TRUNCATE(n, 0) FROM c", "WITH c AS (SELECT 1 n) SELECT TRUNCATE(n, 0) FROM c\nLIMIT 11"],
+      ["WITH c AS (SELECT 1 n) (SELECT truncate (n, 0) FROM c)", "WITH c AS (SELECT 1 n) (SELECT truncate (n, 0) FROM c)\nLIMIT 11"],
+      ["WITH c AS (SELECT 1 n) SELECT INSERT('a', 1, 1, n) FROM c", "WITH c AS (SELECT 1 n) SELECT INSERT('a', 1, 1, n) FROM c\nLIMIT 11"],
+      ["WITH c AS (SELECT 1 n) SELECT n FROM c FOR UPDATE", "WITH c AS (SELECT 1 n) SELECT n FROM c LIMIT 11 FOR UPDATE"],
+      ["WITH c AS (SELECT 1 n) (SELECT n FROM c) FOR  UPDATE", "WITH c AS (SELECT 1 n) (SELECT n FROM c) LIMIT 11 FOR  UPDATE"],
+    ])("limits a MySQL and MariaDB WITH query that only looks like a write: %j", (sql, expected) => {
+      for (const dialect of ["mysql", "mariadb"] as const) {
+        expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 10, dialect)).toEqual({ sql: expected, probeApplied: true });
+      }
+    });
+
+    it.each([
+      "WITH c AS (SELECT 1 n) DELETE FROM t WHERE a IN (SELECT n FROM c)",
+      "WITH c AS (SELECT 1 n) UPDATE t JOIN c ON a = n SET a = 2",
+      "WITH c AS (SELECT n FROM s FOR UPDATE) UPDATE t JOIN c ON a = n SET a = 2",
+      "WITH c AS (SELECT 1 AS truncate) SELECT truncate FROM c",
+    ])("sends a MySQL and MariaDB WITH that may be a write as written, to be capped on arrival: %s", (sql) => {
+      for (const dialect of ["mysql", "mariadb"] as const) {
+        expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 10, dialect)).toEqual({ sql, probeApplied: true });
+      }
+    });
+
     it("does not mistake a SQL Server bracket identifier for a data-modifying CTE", () => {
       const sql = "WITH x AS (SELECT [delete] FROM t) SELECT * FROM x";
       expect(SQLRowLimiter.applyMaxRowsForSQLServer(sql, 100)).toBe(
@@ -529,6 +556,19 @@ describe("SQLRowLimiter", () => {
       });
       // ... but not one that only mentions it inside a string or subquery.
       expect(SQLRowLimiter.applyMaxRowsForOracle("SELECT 'for update' AS s FROM dual", 10)).toContain("FETCH FIRST 10");
+    });
+
+    it("leaves a query that declares PL/SQL as written, since Oracle refuses it in an inline view", () => {
+      const sql = "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM t";
+      expect(SQLRowLimiter.applyMaxRowsForOracle(sql, 10)).toBe(sql);
+      expect(SQLRowLimiter.applyMaxRowsForOracleWithTruncationProbe(sql, 10)).toEqual({
+        sql,
+        probeApplied: false,
+      });
+      // ... but not a CTE that is only named `function`.
+      expect(
+        SQLRowLimiter.applyMaxRowsForOracle("WITH function AS (SELECT 1 a FROM dual) SELECT a FROM function", 10)
+      ).toContain("FETCH FIRST 10");
     });
   });
 
@@ -778,6 +818,7 @@ describe("SQLRowLimiter", () => {
       expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 100, dialect)).toEqual({
         sql: `SELECT * FROM (${sql}\n) AS subq LIMIT 101`,
         probeApplied: true,
+        wrapped: true,
       });
     });
 
@@ -817,6 +858,7 @@ describe("SQLRowLimiter", () => {
       expect(SQLRowLimiter.applyMaxRowsWithTruncationProbe(sql, 100, "postgres")).toEqual({
         sql: `SELECT * FROM (${sql}\n) AS subq LIMIT 101`,
         probeApplied: true,
+        wrapped: true,
       });
     });
 

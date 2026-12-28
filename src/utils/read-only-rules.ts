@@ -2,7 +2,7 @@ import type { SqlConnectorType } from "../connectors/interface.js";
 
 /**
  * What a read-only tool may run, per engine: the one place the classifiers
- * (allowed-keywords.ts, postgres-sql.ts) and the connectors' own checks read.
+ * (allowed-keywords.ts, postgres-sql.ts, mysql-sql.ts) and the connectors' own checks read.
  *
  * Every field is required for every engine, so adding an engine means deciding
  * each of them; an empty list says the engine has nothing of that kind. The
@@ -14,7 +14,7 @@ import type { SqlConnectorType } from "../connectors/interface.js";
  * least-privilege database account remains the security boundary (issue #377).
  */
 export interface ReadOnlyRules {
-  /** Keywords a read statement may start with. */
+  /** Starting keywords used by the classifier or denial messages, when applicable. */
   keywords: readonly string[];
   /**
    * Functions a plain SELECT can call whose effect a read-only transaction does
@@ -95,6 +95,16 @@ const mysqlFamilyFunctions = [
   "keyring_key_remove",
   "keyring_key_generate",
 ] as const;
+
+// Omni identifies allowed statements by their AST. Only the function list
+// participates in the MySQL and MariaDB read-only policy.
+const mysqlFamilyRules: ReadOnlyRules = {
+  keywords: [],
+  functions: mysqlFamilyFunctions,
+  packages: [],
+  patterns: [],
+  statementWords: NO_STATEMENT_WORDS,
+};
 
 export const readOnlyRules: Record<SqlConnectorType, ReadOnlyRules> = {
   // Classified from the parser's AST (postgres-sql.ts), which matches
@@ -220,20 +230,8 @@ export const readOnlyRules: Record<SqlConnectorType, ReadOnlyRules> = {
     patterns: [],
     statementWords: NO_STATEMENT_WORDS,
   },
-  mysql: {
-    keywords: ["select", "with", "explain", "show", "describe", "desc"],
-    functions: mysqlFamilyFunctions,
-    packages: [],
-    patterns: [],
-    statementWords: NO_STATEMENT_WORDS,
-  },
-  mariadb: {
-    keywords: ["select", "with", "explain", "show", "describe", "desc"],
-    functions: mysqlFamilyFunctions,
-    packages: [],
-    patterns: [],
-    statementWords: NO_STATEMENT_WORDS,
-  },
+  mysql: mysqlFamilyRules,
+  mariadb: mysqlFamilyRules,
   sqlite: {
     keywords: ["select", "with", "explain", "pragma"],
     functions: ["load_extension"],
@@ -340,6 +338,13 @@ export const readOnlyRules: Record<SqlConnectorType, ReadOnlyRules> = {
       // Members of the packages above that are called without parentheses
       /\butl_inaddr\s*\.\s*get_host_(?:name|address)\b/i,
       /\bdbms_sql\s*\.\s*open_cursor\b/i,
+      // PL/SQL declared in a query (`WITH FUNCTION f ... SELECT f FROM dual`).
+      // With PRAGMA AUTONOMOUS_TRANSACTION it writes and commits inside a READ
+      // ONLY transaction, and EXECUTE IMMEDIATE hides what it runs. A CTE
+      // named `function` or `procedure` is refused with it: a quoted
+      // subprogram name can make a declaration read like one. A longer name
+      // (`function名`, `procedure$1`) is not: `\b` would end it early.
+      /(?<![\p{L}\p{N}_$#])with\s+(?:function|procedure)(?![\p{L}\p{N}_$#])/iu,
     ],
     statementWords: NO_STATEMENT_WORDS,
   },

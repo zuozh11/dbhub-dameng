@@ -1,3 +1,4 @@
+import { classifyMySQL, isOmniDialect } from "./mysql-sql.js";
 import { classifyPostgresSQL, postgresExplainOptions } from "./postgres-sql.js";
 import { SqlConnectorType } from "../connectors/interface.js";
 import { readOnlyRules, sqlServerDynamicSqlKeywords } from "./read-only-rules.js";
@@ -40,6 +41,16 @@ const mutatingPattern = new RegExp(
  */
 const mutatingPatternWithReplace = new RegExp(
   `\\b(?:${mutatingKeywords.join("|")}|replace\\s+(?:(?:low_priority|delayed)\\s+)?into)\\b`,
+  "i",
+);
+
+/**
+ * The same for MySQL and MariaDB, less what only looks like a write in a
+ * query: the functions INSERT() and TRUNCATE(), and the lock FOR UPDATE.
+ * Neither server takes an INSERT or TRUNCATE statement after a WITH clause.
+ */
+const mutatingPatternMySQL = new RegExp(
+  `${mutatingPatternWithReplace.source}(?<!\\bfor\\s+update)(?<!\\b(?:insert|truncate)(?=\\s*\\())`,
   "i",
 );
 
@@ -91,18 +102,6 @@ const blockedCallPatterns = Object.fromEntries(
 ) as Record<SqlConnectorType, RegExp | null>;
 
 /**
- * Whether stripped MySQL or MariaDB SQL still holds an executable comment, which
- * a read-only tool may not send. Whether a server runs `/*!` or `/*M!` depends on
- * its kind and version, so the text reads two ways: a quote inside one can hide
- * statements (`/*!999999 ' *\/; DROP TABLE t -- '`), and its marks can part a
- * function name from its `(`. No single reading is safe to check. The harmless
- * ones are already stripped (see selectModifierComment in sql-parser.ts).
- */
-function hasExecutableComment(stripped: string, connectorType: SqlConnectorType | string): boolean {
-  return (connectorType === "mysql" || connectorType === "mariadb") && /\/\*m?!/i.test(stripped);
-}
-
-/**
  * Whether SQL calls a function its engine's rules refuse to a read-only tool,
  * under its own name or a quoted one, or uses one of the statement forms they
  * refuse (see ReadOnlyRules). `callsOnly` leaves the statement forms out.
@@ -130,8 +129,8 @@ const mutatingPatternSqlServer = new RegExp(
 
 /** Per-dialect mutating keyword pattern */
 const mutatingPatterns: Partial<Record<SqlConnectorType, RegExp>> = {
-  mysql: mutatingPatternWithReplace,
-  mariadb: mutatingPatternWithReplace,
+  mysql: mutatingPatternMySQL,
+  mariadb: mutatingPatternMySQL,
   sqlite: mutatingPatternWithReplace,
   sqlserver: mutatingPatternSqlServer,
   oracle: mutatingPattern,
@@ -168,9 +167,14 @@ const selectIntoPattern = /\bselect\b[\s\S]+(?<![a-z_$@#])into\b/i;
 const sqliteReadOnlyArgPragmas = new Set([
   "table_info",
   "table_xinfo",
+  "table_list",
   "index_info",
+  "index_xinfo",
   "index_list",
   "foreign_key_list",
+  "foreign_key_check",
+  "integrity_check",
+  "quick_check",
 ]);
 
 /** SQLite no-argument pragmas that mutate database, WAL, or statistics state. */
@@ -272,7 +276,7 @@ function statementExecutedByExplain(afterExplain: string): string | null {
 }
 
 /**
- * Check if a SQL query is read-only. PostgreSQL uses its native AST parser.
+ * PostgreSQL, MySQL and MariaDB use their respective AST parsers.
  * Other dialects use the following keyword checks:
  * 1. Strips comments and string literals before analyzing.
  * 2. Verifies the first keyword is in the allow-list.
@@ -280,6 +284,7 @@ function statementExecutedByExplain(afterExplain: string): string | null {
  * 4. For EXPLAIN statements, rejects EXPLAIN ANALYZE with DML.
  */
 export function isReadOnlySQL(sql: string, connectorType: SqlConnectorType | string): boolean {
+  if (isOmniDialect(connectorType)) return classifyMySQL(sql, connectorType) === "read";
   if (connectorType === "postgres") return classifyPostgresSQL(sql) === "read";
   if (connectorType === "duckdb") return isReadOnlyDuckdbSQL(sql);
   return checkReadOnlyKeywords(sql, connectorType);
@@ -297,7 +302,6 @@ function checkReadOnlyKeywords(sql: string, connectorType: SqlConnectorType | st
   }
   return stripCommentsAndStringsVariants(sql, connectorType as SqlConnectorType).every(
     (cleaned) =>
-      !hasExecutableComment(cleaned, connectorType) &&
       checkReadOnly(cleaned.trim().toLowerCase(), connectorType as SqlConnectorType)
   );
 }
@@ -558,14 +562,18 @@ function checkReadOnly(cleanedSQL: string, connectorType: SqlConnectorType): boo
     return false;
   }
 
+  // A query may open with parentheses: `(SELECT 1) UNION (SELECT 2)`. Nothing
+  // else may, so the word inside has to start a query.
+  const opened = cleanedSQL.match(/^(?:\(\s*)+/)?.[0].length ?? 0;
+
   // The keyword ends at whitespace, but also at `(`, `*`, `+` or `-`, which need
   // no space before them and are part of a name in no engine: `SELECT(a + b)`,
   // `SELECT*FROM t` and `SELECT-1` are ordinary SELECTs. A longer word
   // (`select1` or `select@x`, a procedure name on SQL Server) stays whole.
-  const firstWord = cleanedSQL.match(/^[^\s(*+-]+/)?.[0] ?? "";
+  const firstWord = cleanedSQL.slice(opened).match(/^[^\s(*+-]+/)?.[0] ?? "";
 
   const { keywords, statementWords } = readOnlyRules[connectorType];
-  if (!keywords.includes(firstWord)) {
+  if (!keywords.includes(firstWord) || (opened > 0 && firstWord !== "select" && firstWord !== "with")) {
     return false;
   }
 

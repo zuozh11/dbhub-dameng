@@ -155,6 +155,34 @@ describe("sqlVerdict", () => {
   });
 });
 
+describe("sqlVerdict with a comment after the last semicolon", () => {
+  const engines = ["postgres", "mysql", "mariadb", "sqlite", "sqlserver", "oracle", "clickhouse", "duckdb"] as const;
+  const verdict = (sql: string, engine: (typeof engines)[number]) =>
+    sqlVerdict(policyFromReadonly(true), sql, engine);
+
+  it.each(engines)("allows the reads before it on %s", (engine) => {
+    expect(verdict("SELECT * FROM users; -- all users", engine)).toBe("allow");
+    expect(verdict("SELECT 1 AS a; SELECT 2 AS b;\n/* both */ -- done\n", engine)).toBe("allow");
+  });
+
+  it.each(engines)("still refuses a write around it on %s", (engine) => {
+    expect(verdict("DELETE FROM users; -- all users", engine)).toBe("deny");
+    expect(verdict("SELECT 1; -- one\nDELETE FROM users", engine)).toBe("deny");
+    expect(verdict("SELECT 1; /* one */ DELETE FROM users", engine)).toBe("deny");
+    expect(verdict("SELECT 1; /* one */; DELETE FROM users", engine)).toBe("deny");
+  });
+
+  it("still refuses a batch that calls a procedure by its quoted name", () => {
+    // SQL Server runs the first statement of a batch without EXEC
+    expect(verdict("[wipe_users]; SELECT 1", "sqlserver")).toBe("deny");
+    expect(verdict('"wipe_users"; SELECT 1; -- done', "sqlserver")).toBe("deny");
+  });
+
+  it.each(["sqlite", "sqlserver", "clickhouse", "duckdb"] as const)("still refuses only a comment on %s", (engine) => {
+    expect(verdict("-- nothing to run", engine)).toBe("deny");
+  });
+});
+
 describe("classifyStatement with no space after the leading keyword", () => {
   const engines = ["mysql", "mariadb", "sqlite", "sqlserver", "oracle", "clickhouse"] as const;
 
@@ -184,25 +212,22 @@ describe("classifyStatement with no space after the leading keyword", () => {
 });
 
 describe("classifySQL with backslash-escaped quotes", () => {
+  // The AST uses the default session mode. When modes disagree about
+  // executable text, reject before parsing instead of guessing a class.
   it.each([
-    ["mysql", String.raw`SELECT '\' , '; DROP TABLE t; SELECT ''`, "ddl"],
-    ["mariadb", String.raw`SELECT '\' , '; DROP TABLE t; SELECT ''`, "ddl"],
-    ["mysql", String.raw`SELECT '\' , '; SELECT LOAD_FILE('/etc/passwd'); SELECT ''`, "admin"],
-    [
-      "mysql",
-      String.raw`SELECT '\' , '; SET SESSION transaction_read_only = 0; COMMIT; SELECT ''`,
-      "unknown",
-    ],
-    // NO_BACKSLASH_ESCAPES reading
-    ["mysql", String.raw`SELECT '\'; DROP TABLE t; SELECT ''`, "ddl"],
-    // ANSI_QUOTES reading
-    ["mariadb", String.raw`SELECT 1 AS "\" , '\' , '; DROP TABLE t; SELECT 1 AS "a"`, "ddl"],
-  ] as const)("%s: %s is %s", (dialect, sql, expected) => {
-    expect(classifySQL(sql, dialect)).toBe(expected);
+    ["mysql", String.raw`SELECT '\' , '; DROP TABLE t; SELECT ''`],
+    ["mariadb", String.raw`SELECT '\' , '; DROP TABLE t; SELECT ''`],
+    ["mysql", String.raw`SELECT '\' , '; SELECT LOAD_FILE('/etc/passwd'); SELECT ''`],
+    ["mysql", String.raw`SELECT '\' , '; SET SESSION transaction_read_only = 0; COMMIT; SELECT ''`],
+    ["mysql", String.raw`SELECT '\'; DROP TABLE t; SELECT ''`],
+    ["mariadb", String.raw`SELECT 1 AS "\" , '\' , '; DROP TABLE t; SELECT 1 AS "a"`],
+    ["mysql", String.raw`SELECT 'it\'s' AS a, 'C:\\Users\\me' AS p, "say \"hi\"" AS q`],
+  ] as const)("%s: %s is ambiguous", (dialect, sql) => {
+    expect(classifySQL(sql, dialect)).toBe("unknown");
+    expect(sqlVerdict(policyFromReadonly(true), sql, dialect)).toBe("deny");
   });
 
   it.each([
-    ["mysql", String.raw`SELECT 'it\'s' AS a, 'C:\\Users\\me' AS p, "say \"hi\"" AS q`],
     ["mysql", String.raw`SELECT '\\' AS a, '' AS b, X'41', N'abc'`],
     ["mariadb", String.raw`SELECT 'it''s' AS a, 'C:\Users\me' AS p`],
   ] as const)("%s: %s stays read", (dialect, sql) => {

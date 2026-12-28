@@ -37,6 +37,7 @@ describe("isReadOnlySQL", () => {
 
     it.each<Case>([
       ["SHOW", "sqlite", "SHOW TABLES"],
+      ["an unquoted reserved CTE name", "mysql", "WITH replace AS (SELECT 1) SELECT * FROM replace"],
       ["standalone ANALYZE (updates statistics)", "mysql", "ANALYZE"],
       ["SHOWPLAN (not a real T-SQL statement)", "sqlserver", "SHOWPLAN SELECT * FROM users"],
       ["bare SET SHOWPLAN_XML (session-scoped, handled via EXPLAIN)", "sqlserver", "SET SHOWPLAN_XML ON"],
@@ -53,8 +54,7 @@ describe("isReadOnlySQL", () => {
     );
 
     it.each<Case>([
-      ["a CTE named 'replace'", "mysql", "WITH replace AS (SELECT 1) SELECT * FROM replace"],
-      // MySQL's mutating pattern knows REPLACE INTO; a REPLACE() call must not match it.
+      ["a CTE named 'replace'", "mysql", "WITH `replace` AS (SELECT 1) SELECT * FROM `replace`"],
       ["REPLACE() inside a WITH CTE", "mysql", "WITH cte AS (SELECT REPLACE(name, 'a', 'b') AS cleaned FROM users) SELECT * FROM cte"],
     ])("allows %s (%s)", allows);
   });
@@ -109,6 +109,39 @@ describe("isReadOnlySQL", () => {
     ])("rejects %s, which reaches outside the server", rejects);
   });
 
+  describe("a query that opens with a parenthesis", () => {
+    it.each([
+      ["oracle", "(SELECT 1 FROM dual) UNION (SELECT 2 FROM dual)"],
+      ["oracle", "( ( SELECT 1 FROM dual ) ) ORDER BY 1"],
+      ["oracle", "(WITH c AS (SELECT 1 a FROM dual) SELECT a FROM c) UNION ALL (SELECT 2 FROM dual)"],
+      ["clickhouse", "(SELECT 1) UNION ALL (SELECT 2)"],
+      ["clickhouse", "/* both */ ( (SELECT 1) UNION ALL (SELECT 2) ) LIMIT 1"],
+      ["sqlserver", "(SELECT 1 AS n) UNION ALL (SELECT 2) ORDER BY n"],
+      ["sqlite", "(SELECT 1)"],
+      ["duckdb", "(SELECT 1) UNION ALL (SELECT 2)"],
+    ] as const)("%s allows %s", (dialect, sql) => {
+      expect(isReadOnlySQL(sql, dialect)).toBe(true);
+    });
+
+    it.each([
+      ["a write", "oracle", "(DELETE FROM t)"],
+      ["a write", "clickhouse", "(INSERT INTO t VALUES (1))"],
+      ["a statement that is no query", "clickhouse", "(SHOW TABLES)"],
+      ["a statement that is no query", "oracle", "(EXPLAIN PLAN FOR DELETE FROM t)"],
+      ["a pragma", "sqlite", "(PRAGMA journal_mode = WAL)"],
+      ["nothing", "oracle", "()"],
+      ["nothing", "clickhouse", "( ( "],
+      ["a write in a CTE", "oracle", "(WITH c AS (DELETE FROM t) SELECT 1 FROM dual)"],
+      ["a SELECT ... INTO", "sqlserver", "(SELECT * INTO t2 FROM t)"],
+      ["a SELECT ... INTO OUTFILE", "clickhouse", "(SELECT 1) INTO OUTFILE 'x.csv'"],
+      ["a second statement with no separator", "sqlserver", "(SELECT 1 AS n) DELETE FROM t"],
+      ["a blocked call", "oracle", "(SELECT UTL_HTTP.REQUEST('http://x') FROM dual)"],
+      ["a blocked table function", "clickhouse", "(SELECT * FROM url('http://x', CSV))"],
+    ] as const)("rejects %s inside it (%s)", (_what, dialect, sql) => {
+      expect(isReadOnlySQL(sql, dialect)).toBe(false);
+    });
+  });
+
   describe("Oracle keywords", () => {
     it("allows SELECT, WITH and EXPLAIN [PLAN FOR]", () => {
       expect(isReadOnlySQL("SELECT * FROM dual", "oracle")).toBe(true);
@@ -121,6 +154,20 @@ describe("isReadOnlySQL", () => {
       expect(isReadOnlySQL("DECLARE n NUMBER; BEGIN NULL; END;", "oracle")).toBe(false);
       expect(isReadOnlySQL("MERGE INTO t USING s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET t.x = 1", "oracle")).toBe(false);
       expect(isReadOnlySQL("CALL my_proc()", "oracle")).toBe(false);
+    });
+
+    it("denies a query that declares PL/SQL, which can write and commit on its own", () => {
+      expect(isReadOnlySQL("WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual", "oracle")).toBe(false);
+      expect(isReadOnlySQL("WITH\n  PROCEDURE p IS BEGIN NULL; END;\n  FUNCTION f RETURN NUMBER IS BEGIN p; RETURN 1; END;\nSELECT f FROM dual", "oracle")).toBe(false);
+      expect(isReadOnlySQL('WITH /* x */ FUNCTION "f" RETURN NUMBER IS BEGIN RETURN 1; END; SELECT "f" FROM dual', "oracle")).toBe(false);
+      expect(isReadOnlySQL("SELECT /*+ WITH_PLSQL */ * FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual)", "oracle")).toBe(false);
+      expect(isReadOnlySQL("WITH FUNCTION as$fn RETURN NUMBER IS BEGIN RETURN 1; END; SELECT as$fn FROM dual", "oracle")).toBe(false);
+      // A longer name is not the keyword.
+      expect(isReadOnlySQL("WITH function名 AS (SELECT 1 n FROM dual) SELECT n FROM function名", "oracle")).toBe(true);
+      expect(isReadOnlySQL("WITH procedure$1 AS (SELECT 1 n FROM dual) SELECT n FROM procedure$1", "oracle")).toBe(true);
+      expect(isReadOnlySQL("SELECT * FROM t$with function#1", "oracle")).toBe(true);
+      // The words in a string or as a column name are not a declaration.
+      expect(isReadOnlySQL("SELECT 'with function' AS s, function FROM t", "oracle")).toBe(true);
     });
 
     it("does not let a q-quoted literal hide a write inside a CTE", () => {
@@ -214,6 +261,17 @@ describe("isReadOnlySQL", () => {
       expect(isReadOnlySQL("PRAGMA table_info(users)", "sqlite")).toBe(true);
       expect(isReadOnlySQL("PRAGMA index_list(users)", "sqlite")).toBe(true);
       expect(isReadOnlySQL("PRAGMA foreign_key_list(orders)", "sqlite")).toBe(true);
+    });
+
+    it.each([
+      "PRAGMA table_list(users)",
+      "PRAGMA index_xinfo(idx_users_name)",
+      "PRAGMA foreign_key_check(orders)",
+      "PRAGMA main.foreign_key_check(orders)",
+      "PRAGMA integrity_check(10)",
+      "PRAGMA quick_check(users)",
+    ])("should allow %s, which only reads whatever its argument", (sql) => {
+      expect(isReadOnlySQL(sql, "sqlite")).toBe(true);
     });
   });
 

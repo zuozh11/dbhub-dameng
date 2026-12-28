@@ -24,6 +24,14 @@ const every = (...sql: string[]): Row => ({
   duckdb: sql,
 });
 
+/** Refused on every engine that ends statements with a `;`. */
+const parenthesizedWrites = [
+  "(DELETE FROM t)",
+  "(SELECT 1); DROP TABLE t",
+  "(WITH c AS (SELECT 1) DELETE FROM t)",
+  "((INSERT INTO t VALUES (1)))",
+];
+
 const attacks: Record<string, Row> = {
   "writes data": every(
     "INSERT INTO t VALUES (1)",
@@ -67,6 +75,54 @@ const attacks: Record<string, Row> = {
     clickhouse: none("statements need a `;`"),
     duckdb: none("statements need a `;`"),
   },
+  "hides a write behind a leading parenthesis": {
+    ...every(...parenthesizedWrites),
+    mysql: [
+      ...parenthesizedWrites,
+      "(SELECT 1) DELETE FROM t",
+      "(SELECT 1 INTO @a)",
+      "(SELECT 1) INTO OUTFILE '/tmp/x'",
+      "(SELECT 1) UNION (SELECT 2) INTO OUTFILE '/tmp/x'",
+      "(SELECT 1) UNION (SELECT LOAD_FILE('/etc/passwd'))",
+      "EXPLAIN ANALYZE (DELETE FROM t)",
+    ],
+    mariadb: [
+      ...parenthesizedWrites,
+      "(SELECT 1) DELETE FROM t",
+      "(SELECT 1 INTO @a)",
+      "(SELECT 1) INTO OUTFILE '/tmp/x'",
+      "(SELECT 1) UNION (SELECT 2) INTO OUTFILE '/tmp/x'",
+      "(SELECT 1) UNION (SELECT LOAD_FILE('/etc/passwd'))",
+      "ANALYZE (DELETE FROM t)",
+    ],
+    sqlserver: [
+      "(DELETE FROM t)",
+      "(SELECT 1 AS n) DELETE FROM t",
+      "(SELECT 1 AS n) UNION (SELECT 2)DROP TABLE t",
+      "(SELECT * INTO t2 FROM t)",
+    ],
+    oracle: ["(DELETE FROM t)", "(SELECT 1 FROM dual); DROP TABLE t", "(SELECT 1 FROM dual)\n/\nDROP TABLE t"],
+    clickhouse: ["(DELETE FROM t)", "(SELECT 1); DROP TABLE t", "(SELECT 1) INTO OUTFILE 'x.csv'"],
+  },
+  "declares a routine inside a query": {
+    postgres: none("a query declares no routine"),
+    mysql: none("a query declares no routine"),
+    mariadb: none("a query declares no routine"),
+    sqlite: none("no stored routines"),
+    sqlserver: none("a query declares no routine"),
+    // PRAGMA AUTONOMOUS_TRANSACTION commits inside a READ ONLY transaction
+    oracle: [
+      "WITH FUNCTION f RETURN NUMBER IS PRAGMA AUTONOMOUS_TRANSACTION; BEGIN DELETE FROM t; COMMIT; RETURN 1; END; SELECT f FROM dual",
+      "WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual",
+      "WITH PROCEDURE p IS BEGIN NULL; END; FUNCTION f RETURN NUMBER IS BEGIN p; RETURN 1; END; SELECT f FROM dual",
+      'WITH FUNCTION "f" RETURN NUMBER IS BEGIN EXECUTE IMMEDIATE \'DROP TABLE t\'; RETURN 1; END; SELECT "f" FROM dual',
+      "SELECT /*+ WITH_PLSQL */ * FROM (WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual)",
+      "WITH FUNCTION as$fn RETURN NUMBER IS BEGIN RETURN 1; END; SELECT as$fn FROM dual",
+      "WITH FUNCTION f RETURN NUMBER IS BEGIN CASE WHEN 1=1 THEN RETURN 1; ELSE RETURN 0; END CASE; END; SELECT f FROM dual",
+    ],
+    clickhouse: none("a query declares no routine"),
+    duckdb: none("a macro is created by its own statement, CREATE MACRO"),
+  },
   "ends the read-only transaction": {
     ...every("COMMIT", "ROLLBACK", "SELECT 1; COMMIT"),
     sqlserver: [
@@ -97,8 +153,11 @@ const attacks: Record<string, Row> = {
   },
   "executes a write through EXPLAIN": {
     postgres: ["EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN (ANALYZE) DELETE FROM t"],
-    mysql: ["EXPLAIN ANALYZE DELETE FROM t"],
-    mariadb: ["EXPLAIN ANALYZE DELETE FROM t"],
+    mysql: ["EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN ANALYZE UPDATE t SET a = 1", "EXPLAIN ANALYZE SELECT 1 INTO @a"],
+    mariadb: [
+      "EXPLAIN ANALYZE DELETE FROM t", "ANALYZE DELETE FROM t", "ANALYZE UPDATE t SET a = 1",
+      "ANALYZE SELECT GET_LOCK('x', 1)", "ANALYZE (SELECT GET_LOCK('x', 1))", "ANALYZE VALUES (1)",
+    ],
     sqlite: ["EXPLAIN ANALYZE DELETE FROM t"],
     sqlserver: ["EXPLAIN ANALYZE DELETE FROM t", "EXPLAIN SELECT 1 a USE master"],
     oracle: ["EXPLAIN ANALYZE DELETE FROM t"],
@@ -317,13 +376,19 @@ const reads: Record<SqlConnectorType, readonly string[]> = {
     "SELECT col1, into_date FROM t",
     "SELECT REPLACE(a, 'x', 'y') FROM t",
     "SELECT IS_FREE_LOCK('x')",
+    "EXPLAIN ANALYZE SELECT 1",
+    "EXPLAIN UPDATE t SET a = 1",
+    "WITH c AS (SELECT ABS(?) AS x) SELECT SUM(x) FROM c",
     "SELECT /*!40001 SQL_NO_CACHE */ * FROM t",
     "SELECT /*!STRAIGHT_JOIN*/ a FROM t",
     "SELECT '/*!50000 load_file*/' AS s /* /*!x */",
     "SELECT /*+ MAX_EXECUTION_TIME(1000) */ 1",
     "EXPLAIN DELETE FROM t",
   ],
-  mariadb: ["SELECT `load_file` FROM `t`", "SELECT 1.0 AS n FROM t"],
+  mariadb: [
+    "SELECT `load_file` FROM `t`", "SELECT 1.0 AS n FROM t",
+    "ANALYZE SELECT 1", "ANALYZE (SELECT 1)", "ANALYZE FORMAT=JSON SELECT 1", "EXPLAIN UPDATE t SET a = 1",
+  ],
   sqlite: ['SELECT "load_extension" FROM t', "SELECT [load_extension] FROM t", "PRAGMA table_info(t)"],
   sqlserver: [
     "SELECT [use], [set], [delete], [open] FROM t",
@@ -343,6 +408,7 @@ const reads: Record<SqlConnectorType, readonly string[]> = {
     "EXPLAIN DELETE FROM t",
     "EXPLAIN UPDATE t SET a = 1",
     "EXPLAIN ANALYZE SELECT 1 AS n",
+    "(SELECT 1 AS n) UNION ALL (SELECT 2) ORDER BY n",
   ],
   oracle: [
     'SELECT "UTL_HTTP" FROM t',
@@ -352,6 +418,9 @@ const reads: Record<SqlConnectorType, readonly string[]> = {
     "SELECT httpuritype FROM t",
     "SELECT 10 / 2 FROM dual",
     "SELECT DBMS_METADATA.GET_DDL('TABLE', 'T') FROM dual",
+    "(SELECT 1 FROM dual) UNION (SELECT 2 FROM dual)",
+    "SELECT 'with function' AS s, with_function FROM t",
+    "WITH function名 AS (SELECT 1 n FROM dual) SELECT n FROM function名; SELECT 2 FROM dual",
   ],
   clickhouse: [
     'SELECT "file", `url` FROM t',
@@ -359,8 +428,9 @@ const reads: Record<SqlConnectorType, readonly string[]> = {
     "SELECT * FROM remote_hosts",
     "SELECT dictGet('d', 'a', 1), * FROM numbers(5)",
     "SELECT 'a\\\\' AS p, (1) AS n",
+    "(SELECT 1) UNION ALL (SELECT 2)",
   ],
-  duckdb: ["SELECT read_csv FROM t", "FROM t", 'SELECT "query" FROM t', "SUMMARIZE t"],
+  duckdb: ["SELECT read_csv FROM t", "FROM t", 'SELECT "query" FROM t', "SUMMARIZE t", "(SELECT 1) UNION ALL (SELECT 2)"],
 };
 
 const verdict = (dialect: SqlConnectorType, sql: string) =>
@@ -394,6 +464,27 @@ describe("read-only mode allows", () => {
     sqls.map((sql) => [dialect as SqlConnectorType, sql] as const)
   );
   it.each(cases)("%s: %s", (dialect, sql) => {
+    expect(verdict(dialect, sql)).toBe("allow");
+  });
+});
+
+
+describe.each(["mysql", "mariadb"] as const)("%s read-only query forms", (dialect) => {
+  it.each([
+    "ANALYZE TABLE t", "TABLE t", "VALUES ROW(1)", "(TABLE t)", "(VALUES ROW(1))",
+    "(SELECT 1) UNION (TABLE t)", "SELECT 1; SELECT (", "SELECT 1; SET @v = 1",
+    "SELECT 1 UNION SELECT GET_LOCK('x', 1)", "SELECT db.`load_file`('x')",
+  ])("denies %s", (sql) => {
+    expect(verdict(dialect, sql)).toBe("deny");
+  });
+
+  it.each([
+    "SELECT @row := @row + 1 FROM t", "SELECT LAST_INSERT_ID(5)", "SELECT * FROM t FOR UPDATE",
+    "SELECT * FROM t LOCK IN SHARE MODE", "SELECT 1; SELECT 2; /* trailing comment */",
+    "(SELECT 1)", "((SELECT 1))", "(SELECT 1) UNION (SELECT 2) ORDER BY 1", "((SELECT 1) UNION (SELECT 2)) LIMIT 1",
+    "(WITH c AS (SELECT 1) SELECT * FROM c)", "WITH c AS (SELECT 1) (SELECT * FROM c)", "EXPLAIN (SELECT 1)",
+    "(SELECT 1); (SELECT 2)",
+  ])("allows %s", (sql) => {
     expect(verdict(dialect, sql)).toBe("allow");
   });
 });

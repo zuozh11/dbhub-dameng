@@ -314,6 +314,110 @@ describe('Oracle Connector Integration Tests', () => {
       ).rejects.toMatchObject({ code: 'ORA-00942' });
     });
 
+    it('runs a query that opens with a parenthesis, read-only and capped', async () => {
+      const union = '(SELECT 1 AS n FROM dual) UNION (SELECT 2 FROM dual) ORDER BY 1';
+      expect(sqlVerdict(policyFromReadonly(true), union, 'oracle')).toBe('allow');
+
+      const whole = await oracleTest.connector.executeSQL(union, { readonly: true });
+      expect(whole.resultSets[0].rows).toEqual([{ N: 1 }, { N: 2 }]);
+
+      const capped = await oracleTest.connector.executeSQL(union, { readonly: true, maxRows: 1 });
+      expect(capped.resultSets[0]).toMatchObject({ rows: [{ N: 1 }], rowCount: 1, truncated: true });
+    });
+
+    describe('a query that declares PL/SQL in its WITH clause', () => {
+      const declared = 'WITH FUNCTION plus_one(n NUMBER) RETURN NUMBER IS BEGIN RETURN n + 1; END;';
+
+      it('is sent whole, alone or in a batch', async () => {
+        const result = await oracleTest.connector.executeSQL(
+          `SELECT 1 AS n FROM dual;
+           ${declared}
+           SELECT plus_one(1) AS n FROM dual;
+           SELECT 3 AS n FROM dual`,
+          {}
+        );
+        expect(result.resultSets.map((set) => set.rows)).toEqual([[{ N: 1 }], [{ N: 2 }], [{ N: 3 }]]);
+      });
+
+      // Each is one statement to Oracle, and the batch has a second one after it.
+      it.each([
+        [
+          'a CASE statement in the function',
+          'WITH FUNCTION f RETURN NUMBER IS BEGIN CASE WHEN 1=1 THEN RETURN 1; ELSE RETURN 0; END CASE; END; SELECT f AS n FROM dual',
+          1,
+        ],
+        [
+          'a CASE initializer before another declaration',
+          'WITH FUNCTION f RETURN NUMBER IS x NUMBER := CASE WHEN 1=1 THEN 1 ELSE 0 END; y NUMBER := 2; BEGIN RETURN x + y; END; SELECT f AS n FROM dual',
+          3,
+        ],
+        [
+          'a CTE named function after the declaration',
+          'WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; function AS (SELECT f AS n FROM dual) SELECT n FROM function',
+          1,
+        ],
+        [
+          'a function whose name starts with AS',
+          'WITH FUNCTION as$fn RETURN NUMBER IS BEGIN RETURN 1; END; SELECT as$fn AS n FROM dual',
+          1,
+        ],
+        [
+          'a CTE whose name starts with FUNCTION',
+          'WITH function名 AS (SELECT 1 n FROM dual) SELECT n FROM function名',
+          1,
+        ],
+      ])('ends where Oracle ends it, with %s', async (_what, statement, expected) => {
+        const result = await oracleTest.connector.executeSQL(`${statement}; SELECT 2 AS n FROM dual;`, {});
+        expect(result.resultSets.map((set) => set.rows)).toEqual([[{ N: expected }], [{ N: 2 }]]);
+      });
+
+      // Oracle refuses it inside the inline view that caps other queries (ORA-32034).
+      it('is capped as its rows are fetched', async () => {
+        const sql = `${declared} SELECT plus_one(LEVEL) AS n FROM dual CONNECT BY LEVEL <= 5`;
+        const capped = await oracleTest.connector.executeSQL(sql, { maxRows: 2 });
+        expect(capped.resultSets[0]).toMatchObject({ rows: [{ N: 2 }, { N: 3 }], rowCount: 2, truncated: true });
+
+        const whole = await oracleTest.connector.executeSQL(sql, { maxRows: 5 });
+        expect(whole.resultSets[0].rows).toHaveLength(5);
+        expect(whole.resultSets[0].truncated).toBeUndefined();
+      });
+
+      // The server's READ ONLY transaction does not stop it: an autonomous
+      // transaction writes and commits on its own. So the read-only check does.
+      it('writes inside a READ ONLY transaction, which is why the read-only check refuses it', async () => {
+        await oracleTest.connector.executeSQL(
+          'CREATE TABLE plsql_victim (id NUMBER); INSERT INTO plsql_victim VALUES (1)',
+          {}
+        );
+        const write = `WITH FUNCTION wipe RETURN NUMBER IS
+            PRAGMA AUTONOMOUS_TRANSACTION;
+          BEGIN
+            DELETE FROM plsql_victim;
+            COMMIT;
+            RETURN 1;
+          END;
+          SELECT wipe AS n FROM dual`;
+        try {
+          expect(sqlVerdict(policyFromReadonly(true), write, 'oracle')).toBe('deny');
+
+          await oracleTest.connector.executeSQL(write, { readonly: true });
+          const left = await oracleTest.connector.executeSQL('SELECT COUNT(*) AS n FROM plsql_victim', {});
+          expect(left.resultSets[0].rows).toEqual([{ N: 0 }]);
+        } finally {
+          await oracleTest.connector.executeSQL('DROP TABLE plsql_victim', {});
+        }
+      });
+    });
+
+    it('caps a locking read as its rows are fetched', async () => {
+      const result = await oracleTest.connector.executeSQL(
+        'SELECT name FROM users ORDER BY name FOR UPDATE',
+        { maxRows: 1 }
+      );
+      expect(result.resultSets[0]).toMatchObject({ rowCount: 1, truncated: true });
+      expect(result.resultSets[0].rows).toHaveLength(1);
+    });
+
     it('fetches BLOB columns as Buffers and preserves driver error codes', async () => {
       const blob = await oracleTest.connector.executeSQL(
         "SELECT TO_BLOB(HEXTORAW('DEADBEEF')) AS b FROM dual",
@@ -351,6 +455,92 @@ describe('Oracle Connector Integration Tests', () => {
         END;
       `, {});
       expect(result.resultSets).toHaveLength(1);
+    });
+
+    it('keeps a block whole when a CASE or a local procedure ends before the block does', async () => {
+      const result = await oracleTest.connector.executeSQL(`
+        DECLARE
+          n NUMBER := CASE WHEN 1 = 1 THEN 1 ELSE 0 END;
+          m NUMBER := 2;
+          PROCEDURE bump IS BEGIN n := n + m; END;
+        BEGIN
+          CASE WHEN n = 1 THEN bump; ELSE NULL; END CASE;
+        END;
+        BEGIN CASE WHEN 1 = 1 THEN NULL; ELSE NULL; END CASE; END;
+        SELECT 1 AS n FROM dual
+      `, {});
+      expect(result.resultSets).toHaveLength(3);
+      expect(result.resultSets[2].rows).toEqual([{ N: 1 }]);
+    });
+
+    // A statement sent with the next one appended still "succeeds": Oracle
+    // stores the unit as INVALID. So each case checks what was stored.
+    describe('a stored unit followed by another statement', () => {
+      const units: [string, string, string[]][] = [
+        [
+          'a package that names its callers',
+          'CREATE OR REPLACE PACKAGE split_p1 ACCESSIBLE BY (PROCEDURE caller) IS\n  PROCEDURE a;\nEND split_p1;',
+          ['PACKAGE SPLIT_P1'],
+        ],
+        [
+          'a declaration whose default holds AS',
+          'CREATE OR REPLACE PACKAGE split_p2 AS\n  PROCEDURE p(x NUMBER DEFAULT CAST(NULL AS NUMBER));\nEND split_p2;',
+          ['PACKAGE SPLIT_P2'],
+        ],
+        [
+          'a routine that names its callers, with a default that holds AS',
+          'CREATE OR REPLACE FUNCTION split_f1(x NUMBER DEFAULT CAST(1 AS NUMBER)) RETURN NUMBER ACCESSIBLE BY (FUNCTION g) IS BEGIN RETURN x; END split_f1;',
+          ['FUNCTION SPLIT_F1'],
+        ],
+        [
+          'a package body with a routine named function and statements of its own',
+          [
+            'CREATE OR REPLACE PACKAGE split_p3 AS PROCEDURE a; FUNCTION function RETURN NUMBER; END split_p3;',
+            'CREATE OR REPLACE PACKAGE BODY split_p3 AS',
+            '  g NUMBER := CASE WHEN 1 = 1 THEN 1 ELSE 0 END;',
+            '  FUNCTION later RETURN NUMBER;',
+            '  /* a; it has an END and a BEGIN */',
+            '  PROCEDURE a IS BEGIN CASE WHEN 1 = 1 THEN IF 1 = 1 THEN g := later; END IF; END CASE; END a;',
+            '  FUNCTION function RETURN NUMBER IS BEGIN RETURN 1; END function;',
+            '  FUNCTION later RETURN NUMBER IS',
+            '    PROCEDURE inner IS BEGIN NULL; END inner;',
+            '  BEGIN inner; RETURN 2; END;',
+            'BEGIN',
+            '  g := 5;',
+            'END split_p3;',
+          ].join('\n'),
+          ['PACKAGE SPLIT_P3', 'PACKAGE BODY SPLIT_P3'],
+        ],
+      ];
+
+      afterAll(async () => {
+        await oracleTest.connector.executeSQL(
+          'DROP PACKAGE split_p1; DROP PACKAGE split_p2; DROP FUNCTION split_f1; DROP PACKAGE split_p3',
+          {}
+        );
+      });
+
+      it.each(units)('%s', async (_what, ddl, objects) => {
+        const result = await oracleTest.connector.executeSQL(`${ddl}\nSELECT 2 AS n FROM dual;`, {});
+        expect(result.resultSets.at(-1)?.rows).toEqual([{ N: 2 }]);
+        const stored = await oracleTest.connector.executeSQL(
+          "SELECT object_type || ' ' || object_name AS o, status FROM user_objects WHERE object_name LIKE 'SPLIT\\_%' ESCAPE '\\' ORDER BY 1",
+          {}
+        );
+        const status = new Map(stored.resultSets[0].rows.map((row) => [row.O, row.STATUS]));
+        expect(objects.map((name) => [name, status.get(name)])).toEqual(objects.map((name) => [name, 'VALID']));
+      });
+
+      it.each([
+        ['a CTE named function in a block', 'DECLARE n NUMBER; BEGIN WITH function AS (SELECT 1 n FROM dual) SELECT n INTO n FROM function; END;'],
+        ['a column named function in a cursor', 'DECLARE CURSOR c IS SELECT 1 AS function FROM dual WHERE dummy IS NOT NULL; n NUMBER; BEGIN NULL; END;'],
+        ['a WITH function named function', 'WITH FUNCTION function RETURN NUMBER IS\nBEGIN RETURN 1; END function;\nSELECT function FROM dual;'],
+        ['conditional compilation', 'BEGIN $IF 1 = 1 $THEN NULL; $ELSE NULL; $END END;'],
+      ])('%s', async (_what, statement) => {
+        const result = await oracleTest.connector.executeSQL(`${statement}\nSELECT 2 AS n FROM dual;`, {});
+        expect(result.resultSets).toHaveLength(2);
+        expect(result.resultSets[1].rows).toEqual([{ N: 2 }]);
+      });
     });
 
     it('keeps a PL/SQL block whole in the middle of a mixed batch', async () => {

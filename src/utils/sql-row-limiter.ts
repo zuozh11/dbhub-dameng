@@ -1,5 +1,5 @@
 import { isPostgresSelect } from "./postgres-sql.js";
-import { blankCommentsAndStrings, quotedRanges } from "./sql-parser.js";
+import { blankCommentsAndStrings, declaresOraclePlsql, quotedRanges } from "./sql-parser.js";
 import type { SqlConnectorType, SQLResultSet } from "../connectors/interface.js";
 import { hasMutatingKeyword } from "./allowed-keywords.js";
 
@@ -12,13 +12,19 @@ import { hasMutatingKeyword } from "./allowed-keywords.js";
  * executed result through `SQLRowLimiter.flagTruncation()` to drop the probe
  * row and mark the result set as truncated.
  *
- * It is also true for a `SELECT ... INTO` on MySQL, MariaDB and SQLite.
+ * It is also true for a `SELECT ... INTO` on MySQL, MariaDB and SQLite, and
+ * for a WITH on MySQL and MariaDB that may be a write.
  * That SQL is left as written, but it can still return rows (see
  * applyMaxRowsWithTruncationProbe), and `flagTruncation()` then caps those.
  */
 export interface MaxRowsRewrite {
   sql: string;
   probeApplied: boolean;
+  /**
+   * Set by applyMaxRowsWithTruncationProbe when the statement was put in a
+   * subquery, where a server can rename its columns.
+   */
+  wrapped?: true;
 }
 
 /** Position and value of a clause found at parenthesis depth 0. */
@@ -84,8 +90,10 @@ export class SQLRowLimiter {
   /**
    * "rows" for a query isSelectQuery accepts, "into" for one that would be
    * accepted if it had no INTO of its own (see hasSelectInto), null otherwise.
+   * "unsure" is a WITH on MySQL or MariaDB that holds the word of a write,
+   * which can also be a name there (a column `truncate`).
    */
-  private static classifySelect(sql: string, dialect?: SqlConnectorType): "rows" | "into" | null {
+  private static classifySelect(sql: string, dialect?: SqlConnectorType): "rows" | "into" | "unsure" | null {
     if (dialect === "postgres") {
       // Text the parser cannot read (a Postgres-compatible engine's own
       // syntax, say) falls through to the keyword heuristic below.
@@ -100,7 +108,7 @@ export class SQLRowLimiter {
     const isSelect =
       firstKeyword === "select" || (firstKeyword === "with" && !hasMutatingKeyword(blankedSQL, dialect));
     if (!isSelect) {
-      return null;
+      return firstKeyword === "with" && (dialect === "mysql" || dialect === "mariadb") ? "unsure" : null;
     }
     return this.hasSelectInto(sql, dialect) ? "into" : "rows";
   }
@@ -147,11 +155,11 @@ export class SQLRowLimiter {
     maxRows: number,
     limit: TopLevelClause | null,
     dialect?: SqlConnectorType
-  ): string {
+  ): Pick<MaxRowsRewrite, "sql" | "wrapped"> {
     if (limit !== null && limit.value !== null) {
       // Replace only the count, preserving any offset and nested limits.
       const effectiveLimit = Math.min(limit.value, maxRows);
-      return `${sql.slice(0, limit.index)}${effectiveLimit}${sql.slice(limit.index + limit.length)}`;
+      return { sql: `${sql.slice(0, limit.index)}${effectiveLimit}${sql.slice(limit.index + limit.length)}` };
     }
 
     // MySQL and MariaDB reject a LIMIT after the locking clause.
@@ -163,7 +171,7 @@ export class SQLRowLimiter {
         const before = blankCommentsAndStrings(sql, dialect).slice(0, lock.index);
         const opener = /(\/\*M?!(?:\d{5,6})?)(?:(?!\*\/)[^])*$/i.exec(before)?.[1];
         const clause = opener ? `*/ LIMIT ${maxRows} ${opener} ` : `LIMIT ${maxRows} `;
-        return `${sql.slice(0, lock.index)}${clause}${sql.slice(lock.index)}`;
+        return { sql: `${sql.slice(0, lock.index)}${clause}${sql.slice(lock.index)}` };
       }
     }
 
@@ -173,8 +181,8 @@ export class SQLRowLimiter {
     return limit === null &&
       !(dialect === "sqlite" && this.endsInValues(sql)) &&
       !(dialect === "postgres" && this.postgresRejectsAppendedLimit(sql, appended))
-      ? appended
-      : `SELECT * FROM (${body}\n) AS subq LIMIT ${maxRows}${semicolon}`;
+      ? { sql: appended }
+      : { sql: `SELECT * FROM (${body}\n) AS subq LIMIT ${maxRows}${semicolon}`, wrapped: true };
   }
 
   /**
@@ -599,7 +607,7 @@ export class SQLRowLimiter {
       return sql;
     }
 
-    return this.applyLimitToQuery(sql, maxRows, this.findTopLevelLimit(sql, dialect), dialect);
+    return this.applyLimitToQuery(sql, maxRows, this.findTopLevelLimit(sql, dialect), dialect).sql;
   }
 
   /**
@@ -636,7 +644,7 @@ export class SQLRowLimiter {
    * `WITH ... SELECT` needs no special casing.
    */
   static applyMaxRowsForOracle(sql: string, maxRows: number | undefined): string {
-    if (!maxRows || !this.isSelectQuery(sql, "oracle") || this.hasOracleForUpdate(sql)) {
+    if (!maxRows || !this.isSelectQuery(sql, "oracle") || this.cannotWrapForOracle(sql)) {
       return sql;
     }
     const { sql: sqlWithoutSemicolon } = trimSemicolon(sql);
@@ -656,17 +664,26 @@ export class SQLRowLimiter {
   }
 
   /**
+   * A query Oracle refuses inside an inline view: a locking read, or one that
+   * declares PL/SQL in its WITH clause (ORA-32034, with the WITH_PLSQL hint
+   * too). The connector caps what such a query returns as it fetches.
+   */
+  private static cannotWrapForOracle(sql: string): boolean {
+    return this.hasOracleForUpdate(sql) || declaresOraclePlsql(sql);
+  }
+
+  /**
    * Oracle variant of applyMaxRowsWithTruncationProbe. Because the cap always
    * wraps (see applyMaxRowsForOracle), the probe is applied to every
    * row-returning statement; a query whose own cap is tighter than maxRows
    * returns fewer than maxRows + 1 rows and is therefore never flagged.
-   * A `FOR UPDATE` statement is never capped (see hasOracleForUpdate).
+   * A query that cannot be wrapped is left as written (see cannotWrapForOracle).
    */
   static applyMaxRowsForOracleWithTruncationProbe(
     sql: string,
     maxRows: number | undefined
   ): MaxRowsRewrite {
-    if (!maxRows || !this.isSelectQuery(sql, "oracle") || this.hasOracleForUpdate(sql)) {
+    if (!maxRows || !this.isSelectQuery(sql, "oracle") || this.cannotWrapForOracle(sql)) {
       return { sql, probeApplied: false };
     }
     return { sql: this.applyMaxRowsForOracle(sql, maxRows + 1), probeApplied: true };
@@ -686,6 +703,8 @@ export class SQLRowLimiter {
    * A `SELECT ... INTO` is left as written, since a cap would cut what it
    * writes. `probeApplied` is still true, because the server may skip the INTO
    * and return the rows: `/*!80000 INTO @v *\/` is a comment to MariaDB 11.
+   * So is a WITH that may be a write: a LIMIT could change what it writes, and
+   * if it is a query its rows are capped once they arrive.
    */
   static applyMaxRowsWithTruncationProbe(
     sql: string,
@@ -694,13 +713,13 @@ export class SQLRowLimiter {
   ): MaxRowsRewrite {
     const kind = maxRows ? this.classifySelect(sql, dialect) : null;
     if (!maxRows || kind !== "rows") {
-      return { sql, probeApplied: kind === "into" };
+      return { sql, probeApplied: kind !== null };
     }
     const limit = this.findTopLevelLimit(sql, dialect);
     if (limit !== null && limit.value !== null && limit.value <= maxRows) {
       return { sql, probeApplied: false };
     }
-    return { sql: this.applyLimitToQuery(sql, maxRows + 1, limit, dialect), probeApplied: true };
+    return { ...this.applyLimitToQuery(sql, maxRows + 1, limit, dialect), probeApplied: true };
   }
 
   /**
