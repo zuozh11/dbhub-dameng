@@ -1,3 +1,6 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+import { channel } from "node:diagnostics_channel";
+import type { Socket } from "node:net";
 import oracledb from "oracledb";
 import {
   Connector,
@@ -13,18 +16,19 @@ import {
   ConnectorConfig,
   HealthCheckResult,
 } from "../interface.js";
-import { computeHitRatioPct, toNullableNumber } from "../health-check-utils.js";
+import { DATABASES } from "../databases.js";
+import { cacheFromReads, connectionMetrics } from "../health-check-utils.js";
 import { groupIndexColumns } from "../introspection-utils.js";
 import { SafeURL, bracketIPv6, rawQueryParamValues } from "../../utils/safe-url.js";
-import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
-import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
+import { assertDSNScheme } from "../../utils/dsn-obfuscate.js";
+import { flagTruncation, limitOracleRows } from "../../utils/sql-row-limiter.js";
 import {
   LEADING_SQL_NOISE,
   blankCommentsAndStrings,
   splitSQLStatements,
   stripCommentsAndStrings,
 } from "../../utils/sql-parser.js";
-import { isReadOnlySQL } from "../../utils/allowed-keywords.js";
+import { classifyByKeywords } from "../../utils/allowed-keywords.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { DEFAULT_CONNECTION_TIMEOUT_SECONDS } from "../../utils/connect-timeout.js";
 import { expandHomeDir } from "../../utils/home-dir.js";
@@ -92,11 +96,7 @@ export interface OracleConnectionConfig {
  */
 export class OracleDSNParser implements DSNParser {
   async parse(dsn: string, config?: ConnectorConfig): Promise<OracleConnectionConfig> {
-    if (!this.isValidDSN(dsn)) {
-      throw new Error(
-        `Invalid Oracle DSN format.\nProvided: ${obfuscateDSNPassword(dsn)}\nExpected: ${this.getSampleDSN()}`
-      );
-    }
+    assertDSNScheme(dsn, "oracle");
 
     try {
       const url = new SafeURL(dsn);
@@ -132,7 +132,7 @@ export class OracleDSNParser implements DSNParser {
       const sslmode = sslmodes.at(-1);
 
       const host = url.hostname;
-      const port = url.port ? parseInt(url.port, 10) : 1521;
+      const port = url.port ? parseInt(url.port, 10) : DATABASES.oracle.port;
       const service = url.database;
       if (!host) {
         throw new Error("Oracle DSN must include a host");
@@ -203,13 +203,39 @@ export class OracleDSNParser implements DSNParser {
       );
     }
   }
+}
 
-  getSampleDSN(): string {
-    return "oracle://username:password@localhost:1521/FREEPDB1?sslmode=disable";
-  }
+// Thin mode stops connectTimeout at listener acceptance. The pool opens its
+// first socket in a background task started by createPool(), and close() waits
+// for that task. Track only this pool's sockets until the first query returns.
+const poolContext = new AsyncLocalStorage<symbol>();
+const clientSockets = channel("net.client.socket");
 
-  isValidDSN(dsn: string): boolean {
-    return dsn.startsWith("oracle://");
+async function withLoginTimeout(seconds: number | undefined, login: () => Promise<void>): Promise<void> {
+  if (!oracledb.thin || !seconds) return login();
+
+  const id = Symbol();
+  const sockets: Socket[] = [];
+  let timer: NodeJS.Timeout | undefined;
+  let timeout: Error | undefined;
+  const capture = (message: unknown) => {
+    if (poolContext.getStore() !== id) return;
+    sockets.push((message as { socket: Socket }).socket);
+    timer ??= setTimeout(() => {
+      // The driver needs an error event to skip its final write on a dead socket.
+      timeout = Object.assign(new Error(`Oracle login timed out after ${seconds} s`), { code: "ETIMEDOUT" });
+      for (const socket of sockets) socket.destroy(timeout);
+    }, seconds * 1000);
+  };
+
+  clientSockets.subscribe(capture);
+  try {
+    await poolContext.run(id, login);
+  } catch (error) {
+    throw timeout ?? error;
+  } finally {
+    clearTimeout(timer);
+    clientSockets.unsubscribe(capture);
   }
 }
 
@@ -226,7 +252,7 @@ export class OracleDSNParser implements DSNParser {
  */
 export class OracleConnector implements Connector {
   id: ConnectorType = "oracle";
-  name = "Oracle";
+  name = DATABASES[this.id].name;
   dsnParser = new OracleDSNParser();
 
   private pool?: oracledb.Pool;
@@ -268,15 +294,15 @@ export class OracleConnector implements Connector {
         }
         oracledb.initOracleClient();
       }
-      this.pool = await oracledb.createPool(parsed.pool);
-
-      // Resolve the session's default schema once; it doubles as the
-      // connection smoke test so a bad credential fails here, not on first use.
-      const rows = await this.query<{ SCHEMA_NAME: string }>(
-        { module: "connect", action: "connect" },
-        "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name FROM dual"
-      );
-      this.defaultSchema = rows[0]?.SCHEMA_NAME ?? OracleConnector.foldIdentifier(parsed.pool.user ?? "");
+      await withLoginTimeout(parsed.pool.connectTimeout, async () => {
+        this.pool = await oracledb.createPool(parsed.pool);
+        // Resolve the default schema and check the credentials before serving calls.
+        const rows = await this.query<{ SCHEMA_NAME: string }>(
+          { module: "connect", action: "connect" },
+          "SELECT SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') AS schema_name FROM dual"
+        );
+        this.defaultSchema = rows[0]?.SCHEMA_NAME ?? OracleConnector.foldIdentifier(parsed.pool.user ?? "");
+      });
 
       if (initScript) {
         // Logged in and answering: from here the time is the script's own.
@@ -397,23 +423,10 @@ export class OracleConnector implements Connector {
     return Number(text);
   }
 
-  /**
-   * See fetchTypeHandler. Receives the driver's Date for a DATE or TIMESTAMP
-   * and returns the stored value as `YYYY-MM-DD HH:MM:SS[.mmm]`. Public for
-   * unit testing.
-   *
-   * The driver builds that Date from the stored year, month, ... in the
-   * host's timezone, so serialized as an instant it is off by the host's UTC
-   * offset: on a host in Asia/Tokyo `DATE '2024-03-01'` came back as
-   * `2024-02-29T15:00:00.000Z`. Reading the same fields back in the host's
-   * timezone undoes that whatever the timezone is. Two limits are the
-   * driver's: it keeps milliseconds only, and a time the host's timezone
-   * skips for daylight saving reads one hour later.
-   */
-  static formatWallClock<T>(value: T | null): string | null {
-    if (!(value instanceof Date)) {
-      return null;
-    }
+  // The driver constructs DATE and TIMESTAMP in the host zone. Read the
+  // same local fields back, retaining the milliseconds the driver provides.
+  private static formatWallClock(value: unknown): string | null {
+    if (!(value instanceof Date)) return null;
     const pad = (n: number, width = 2): string => String(n).padStart(width, "0");
     const year = value.getFullYear();
     const date = `${year < 0 ? "-" : ""}${pad(Math.abs(year), 4)}-${pad(value.getMonth() + 1)}-${pad(value.getDate())}`;
@@ -686,14 +699,7 @@ export class OracleConnector implements Connector {
     try {
       const [sessions, params] = await this.withConnection(tag, (connection) =>
         Promise.all([
-          OracleConnector.fetchRows<{
-            TOTAL: number;
-            ACTIVE: number;
-            IDLE: number;
-            IDLE_IN_TRANSACTION: number;
-            LONGEST_IDLE_IN_TRANSACTION_SECONDS: number | null;
-            LONGEST_ACTIVE_QUERY_SECONDS: number | null;
-          }>(
+          OracleConnector.fetchRows<Record<string, unknown>>(
             connection,
             // STATUS is ACTIVE (running a call), INACTIVE (idle), or one of
             // the transitional states KILLED / SNIPED / CACHED, which count
@@ -702,12 +708,12 @@ export class OracleConnector implements Connector {
             // LAST_CALL_ET is seconds since the current call began (ACTIVE)
             // or since the last call ended (otherwise).
             `SELECT
-               COUNT(*) AS total,
-               SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END) AS active,
-               SUM(CASE WHEN status = 'INACTIVE' THEN 1 ELSE 0 END) AS idle,
-               SUM(CASE WHEN status = 'INACTIVE' AND taddr IS NOT NULL THEN 1 ELSE 0 END) AS idle_in_transaction,
-               MAX(CASE WHEN status = 'INACTIVE' AND taddr IS NOT NULL THEN last_call_et END) AS longest_idle_in_transaction_seconds,
-               MAX(CASE WHEN status = 'ACTIVE' THEN last_call_et END) AS longest_active_query_seconds
+               COUNT(*) AS "total",
+               SUM(CASE WHEN status = 'ACTIVE' THEN 1 ELSE 0 END) AS "active",
+               SUM(CASE WHEN status = 'INACTIVE' THEN 1 ELSE 0 END) AS "idle",
+               SUM(CASE WHEN status = 'INACTIVE' AND taddr IS NOT NULL THEN 1 ELSE 0 END) AS "idle_in_transaction",
+               MAX(CASE WHEN status = 'INACTIVE' AND taddr IS NOT NULL THEN last_call_et END) AS "longest_idle_in_transaction_seconds",
+               MAX(CASE WHEN status = 'ACTIVE' THEN last_call_et END) AS "longest_active_query_seconds"
              FROM v$session
              WHERE type = 'USER'
                AND sid <> SYS_CONTEXT('USERENV', 'SID')`
@@ -718,21 +724,8 @@ export class OracleConnector implements Connector {
           ),
         ])
       );
-      const conn = sessions[0];
-      const maxConnections = params.length > 0 ? Number(params[0].VALUE) : null;
-
-      result.connections = {
-        total: Number(conn.TOTAL ?? 0),
-        active: Number(conn.ACTIVE ?? 0),
-        idle: Number(conn.IDLE ?? 0),
-        idleInTransaction: Number(conn.IDLE_IN_TRANSACTION ?? 0),
-        // Oracle has no equivalent of Postgres's "idle in transaction
-        // (aborted)" state: a failed statement is rolled back on its own
-        // and leaves the transaction usable.
-        maxConnections: maxConnections !== null && maxConnections > 0 ? maxConnections : null,
-        longestIdleInTransactionSeconds: toNullableNumber(conn.LONGEST_IDLE_IN_TRANSACTION_SECONDS),
-        longestActiveQuerySeconds: toNullableNumber(conn.LONGEST_ACTIVE_QUERY_SECONDS),
-      };
+      const maxConnections = Number(params[0]?.VALUE);
+      result.connections = connectionMetrics(sessions[0], maxConnections > 0 ? maxConnections : null);
     } catch {
       notes.push(
         "Connection pool metrics unavailable: connecting user lacks SELECT on V$SESSION / V$PARAMETER (grant SELECT_CATALOG_ROLE or SELECT ANY DICTIONARY)."
@@ -751,21 +744,14 @@ export class OracleConnector implements Connector {
       const logicalReads = (byName["db block gets"] ?? 0) + (byName["consistent gets"] ?? 0);
       const physicalReads = byName["physical reads"] ?? 0;
 
-      result.bufferCache = {
-        hitRatioPct: computeHitRatioPct(logicalReads, physicalReads),
-        blocksHit: logicalReads - physicalReads,
-        blocksRead: physicalReads,
-      };
+      result.buffer_cache = cacheFromReads(logicalReads, physicalReads);
     } catch {
       notes.push(
         "Buffer cache metrics unavailable: connecting user lacks SELECT on V$SYSSTAT (grant SELECT_CATALOG_ROLE or SELECT ANY DICTIONARY)."
       );
     }
 
-    if (notes.length > 0) {
-      result.notes = notes;
-    }
-
+    if (notes.length) result.notes = notes;
     return result;
   }
 
@@ -921,20 +907,17 @@ export class OracleConnector implements Connector {
       const resultSets: SQLResultSet[] = [];
       for (const statement of statements) {
         // Oracle runs one statement per round trip, so the cap is applied per statement.
-        const { sql: processedSQL, probeApplied } =
-          SQLRowLimiter.applyMaxRowsForOracleWithTruncationProbe(statement, options.maxRows);
-
-        // A query the cap could not be written into (a locking read, or one
-        // that declares PL/SQL) is cut as it is fetched instead, with the same
-        // extra row to tell a cut result from a whole one.
-        const fetchCap = options.maxRows && !probeApplied ? options.maxRows + 1 : undefined;
+        // Fetch one extra row to detect truncation. When the statement cannot
+        // be wrapped, apply the same cap in the driver.
+        const fetchCap = options.maxRows && options.maxRows + 1;
+        const processedSQL = limitOracleRows(statement, fetchCap);
         const result = await connection.execute<Record<string, unknown>>(
           processedSQL,
           OracleConnector.bindsFor(statement, parameters ?? []),
           {
             outFormat: oracledb.OUT_FORMAT_OBJECT,
             fetchTypeHandler: OracleConnector.fetchTypeHandler,
-            ...(fetchCap ? { maxRows: fetchCap } : {}),
+            ...(fetchCap && processedSQL === statement ? { maxRows: fetchCap } : {}),
           }
         );
 
@@ -944,7 +927,7 @@ export class OracleConnector implements Connector {
           rows,
           rowCount: result.rows ? rows.length : result.rowsAffected ?? 0,
         };
-        SQLRowLimiter.flagTruncation(resultSet, options.maxRows, true);
+        flagTruncation(resultSet, options.maxRows, true);
         resultSets.push(resultSet);
       }
 
@@ -992,7 +975,7 @@ export class OracleConnector implements Connector {
     // explained statement is never executed, but in read-only mode it must
     // still be a read statement so this path cannot become a side channel for
     // parsing DML/DDL under a read-only tool.
-    if (readonly && !isReadOnlySQL(innerQuery, "oracle")) {
+    if (readonly && classifyByKeywords(innerQuery, "oracle") !== "read") {
       throw new Error("Read-only mode: EXPLAIN is only allowed for read statements");
     }
 

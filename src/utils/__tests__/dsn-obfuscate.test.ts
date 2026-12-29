@@ -2,8 +2,6 @@ import { describe, it, expect } from 'vitest';
 import {
   obfuscateDSNPassword,
   REDACTED_DSN,
-  getDatabaseTypeFromDSN,
-  getDefaultPortForType,
   parseConnectionInfoFromDSN,
 } from '../dsn-obfuscate.js';
 
@@ -11,6 +9,8 @@ describe('DSN Obfuscation Utilities', () => {
   describe('obfuscateDSNPassword', () => {
     it.each([
       ['postgres://user:secretpass@localhost:5432/db', 'postgres://user:********@localhost:5432/db'],
+      ['redis://inspector:hunter2@cache.example.com:6379/0', 'redis://inspector:*******@cache.example.com:6379/0'],
+      ['rediss://inspector:hunter2@cache.example.com:6379/0', 'rediss://inspector:*******@cache.example.com:6379/0'],
       // Nothing to mask: no password, SQLite path, empty string
       ['postgres://user@localhost:5432/db', 'postgres://user@localhost:5432/db'],
       ['sqlite:///path/to/database.db', 'sqlite:///path/to/database.db'],
@@ -70,17 +70,6 @@ describe('DSN Obfuscation Utilities', () => {
     });
   });
 
-  describe('getDatabaseTypeFromDSN', () => {
-    // The scheme-to-type mapping of every supported scheme is asserted through
-    // parseConnectionInfoFromDSN below, which returns it as `type`.
-    it.each([
-      ['db2://user:pass@localhost:50000/db', 'unknown protocol'],
-      ['', 'empty DSN'],
-    ])('should return undefined for %s', (dsn) => {
-      expect(getDatabaseTypeFromDSN(dsn)).toBeUndefined();
-    });
-  });
-
   describe('parseConnectionInfoFromDSN', () => {
     it.each([
       ['postgres://pguser:secret@db.example.com:5433/mydb', { type: 'postgres', host: 'db.example.com', port: 5433, database: 'mydb', user: 'pguser' }],
@@ -90,6 +79,8 @@ describe('DSN Obfuscation Utilities', () => {
       ['sqlserver://sa:StrongPass@sqlserver.local:1433/master', { type: 'sqlserver', host: 'sqlserver.local', port: 1433, database: 'master', user: 'sa' }],
       ['oracle://app:secret@ora.local:1521/FREEPDB1', { type: 'oracle', host: 'ora.local', port: 1521, database: 'FREEPDB1', user: 'app' }],
       ['clickhouse://reader:secret@ch.local:8123/analytics', { type: 'clickhouse', host: 'ch.local', port: 8123, database: 'analytics', user: 'reader' }],
+      ['redis://inspector:hunter2@cache.example.com/0', { type: 'redis', host: 'cache.example.com', database: '0', user: 'inspector' }],
+      ['rediss://inspector:hunter2@cache.example.com/0', { type: 'redis', host: 'cache.example.com', database: '0', user: 'inspector' }],
       // Edge cases: no port, query parameters, no user credentials
       ['postgres://user:pass@localhost/db', { type: 'postgres', host: 'localhost', database: 'db', user: 'user' }],
       ['postgres://user:pass@localhost:5432/db?sslmode=require', { type: 'postgres', host: 'localhost', port: 5432, database: 'db', user: 'user' }],
@@ -104,22 +95,10 @@ describe('DSN Obfuscation Utilities', () => {
     it.each([
       ['', 'empty'],
       ['not-a-valid-dsn', 'invalid'],
+      ['db2://localhost/db', 'unknown protocol'],
+      ['constructor://localhost/db', 'inherited property'],
     ])('should return null for %s DSN', (dsn) => {
       expect(parseConnectionInfoFromDSN(dsn)).toBeNull();
     });
-  });
-});
-
-describe('getDefaultPortForType', () => {
-  it('gives ClickHouse its HTTP port, or its HTTPS port when the sslmode asks for TLS', () => {
-    expect(getDefaultPortForType('clickhouse')).toBe(8123);
-    expect(getDefaultPortForType('clickhouse', 'disable')).toBe(8123);
-    expect(getDefaultPortForType('clickhouse', 'require')).toBe(8443);
-    expect(getDefaultPortForType('clickhouse', 'verify-full')).toBe(8443);
-  });
-
-  it('ignores sslmode for databases with one port', () => {
-    expect(getDefaultPortForType('postgres', 'require')).toBe(5432);
-    expect(getDefaultPortForType('sqlite', 'require')).toBeUndefined();
   });
 });

@@ -8,11 +8,12 @@ import {
   ExecuteOptions,
   ConnectorConfig,
 } from "../interface.js";
-import { castMySQLJson, MySQLFamilyConnector } from "../mysql-family-connector.js";
+import { DATABASES } from "../databases.js";
+import { castMySQLColumn, MySQLFamilyConnector } from "../mysql-family-connector.js";
 import type { MySQLFamilyQuery } from "../mysql-family-introspection.js";
 import { readMySQLFamilySslMode, type MySQLFamilySslMode } from "../mysql-family-ssl.js";
 import { SafeURL } from "../../utils/safe-url.js";
-import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
+import { assertDSNScheme } from "../../utils/dsn-obfuscate.js";
 import { requireDatabaseInDSN, MissingDatabaseError } from "../../utils/dsn-database.js";
 import {
   withReadOnlyTransaction,
@@ -26,11 +27,6 @@ import {
 } from "../../utils/query-timeout.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { getApplicationName } from "../../utils/app-identity.js";
-
-// MariaDB's dateStrings would also disable timezone handling for DATETIME
-// and TIMESTAMP. Only DATE should bypass conversion to a host-local midnight.
-const castColumn: mariadb.TypeCastFunction = (field, next) =>
-  field.type === "DATE" ? field.string() : castMySQLJson(field, next);
 
 /**
  * mariadb driver `ssl` option for an sslmode. With certificate verification
@@ -81,14 +77,7 @@ class MariadbDSNParser implements DSNParser {
   async parse(dsn: string, config?: ConnectorConfig): Promise<mariadb.ConnectionConfig> {
     const connectionTimeoutSeconds = config?.connectionTimeoutSeconds;
     const queryTimeoutSeconds = config?.queryTimeoutSeconds;
-    // Basic validation
-    if (!this.isValidDSN(dsn)) {
-      const obfuscatedDSN = obfuscateDSNPassword(dsn);
-      const expectedFormat = this.getSampleDSN();
-      throw new Error(
-        `Invalid MariaDB DSN format.\nProvided: ${obfuscatedDSN}\nExpected: ${expectedFormat}`
-      );
-    }
+    assertDSNScheme(dsn, "mariadb");
 
     try {
       // Use the SafeURL helper instead of the built-in URL
@@ -100,7 +89,7 @@ class MariadbDSNParser implements DSNParser {
 
       const connectionConfig: mariadb.ConnectionConfig = {
         host: url.hostname,
-        port: url.port ? parseInt(url.port) : 3306,
+        port: url.port ? parseInt(url.port) : DATABASES.mariadb.port,
         database,
         user: url.username,
         password: url.password,
@@ -162,18 +151,6 @@ class MariadbDSNParser implements DSNParser {
       throw new Error(
         `Failed to parse MariaDB DSN: ${error instanceof Error ? error.message : String(error)}`
       );
-    }
-  }
-
-  getSampleDSN(): string {
-    return "mariadb://root:password@localhost:3306/db?sslmode=require";
-  }
-
-  isValidDSN(dsn: string): boolean {
-    try {
-      return dsn.startsWith('mariadb://');
-    } catch (error) {
-      return false;
     }
   }
 }
@@ -257,7 +234,7 @@ async function checkFirstConnection(pool: mariadb.Pool, timeoutMs: number): Prom
  */
 export class MariaDBConnector extends MySQLFamilyConnector {
   id = "mariadb" as const;
-  name = "MariaDB";
+  name = DATABASES[this.id].name;
   dsnParser = new MariadbDSNParser();
 
   private pool: mariadb.Pool | null = null;
@@ -372,7 +349,8 @@ export class MariaDBConnector extends MySQLFamilyConnector {
       // Engine-level read-only backstop (shared with MySQL); see
       // withReadOnlyTransaction for the semantics.
       return await withReadOnlyTransaction(
-        conn,
+        // The same deadline as on the query below.
+        { query: (statement) => withClientQueryDeadline(conn.query(statement), this.clientQueryTimeoutMs) },
         options.readonly,
         MARIADB_READ_ONLY_BACKSTOP,
         () =>
@@ -388,7 +366,7 @@ export class MariaDBConnector extends MySQLFamilyConnector {
               sql: processedSQL,
               rowsAsArray: true,
               metaAsArray: true,
-              typeCast: castColumn,
+              typeCast: castMySQLColumn,
             };
             return withClientQueryDeadline(
               parameters && parameters.length > 0

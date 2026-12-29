@@ -22,11 +22,13 @@ import {
   ConnectorConfig,
   HealthCheckResult,
 } from "../interface.js";
+import { DATABASES, getDefaultPortForType } from "../databases.js";
 import { computeHitRatioPct } from "../health-check-utils.js";
 import { APPLICATION_NAME, getApplicationName } from "../../utils/app-identity.js";
 import { SafeURL, bracketIPv6, rawQueryParamValues } from "../../utils/safe-url.js";
-import { obfuscateDSNPassword, getDefaultPortForType } from "../../utils/dsn-obfuscate.js";
+import { assertDSNScheme } from "../../utils/dsn-obfuscate.js";
 import { dropCommentOnlyStatements, splitSQLStatements, stripCommentsAndStrings } from "../../utils/sql-parser.js";
+import { parseClickHouseJson } from "../../utils/json-numbers.js";
 import { objectRows } from "../../utils/result-columns.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { ClientQueryTimeoutError, clientQueryTimeoutMs } from "../../utils/query-timeout.js";
@@ -59,11 +61,7 @@ export interface ClickHouseConnectionConfig {
  */
 export class ClickHouseDSNParser implements DSNParser {
   async parse(dsn: string, _config?: ConnectorConfig): Promise<ClickHouseConnectionConfig> {
-    if (!this.isValidDSN(dsn)) {
-      throw new Error(
-        `Invalid ClickHouse DSN format.\nProvided: ${obfuscateDSNPassword(dsn)}\nExpected: ${this.getSampleDSN()}`
-      );
-    }
+    assertDSNScheme(dsn, "clickhouse");
 
     try {
       const url = new SafeURL(dsn);
@@ -104,14 +102,6 @@ export class ClickHouseDSNParser implements DSNParser {
         `Failed to parse ClickHouse DSN: ${error instanceof Error ? error.message : String(error)}`
       );
     }
-  }
-
-  getSampleDSN(): string {
-    return "clickhouse://default:password@localhost:8123/default?sslmode=disable";
-  }
-
-  isValidDSN(dsn: string): boolean {
-    return dsn.startsWith("clickhouse://");
   }
 }
 
@@ -183,31 +173,6 @@ interface QuerySummary {
   written_rows?: string;
   written_bytes?: string;
   elapsed_ns?: string;
-}
-
-/**
- * JSON.parse reviver that keeps a number a double cannot hold exactly as its
- * source text. ClickHouse writes 64-bit integers and decimals as bare numbers
- * unless the output settings quote them, which a user restricted to
- * `readonly = 1` cannot ask for, and a plain JSON.parse would silently round
- * a 64-bit id or a Decimal(38, 2) amount.
- *
- * A literal is exact when the double it parses to prints back as the same
- * digits. Floats pass, since ClickHouse writes them in the shortest form that
- * round-trips, as JavaScript does; exponent notation is only ever a float.
- */
-export function keepExactNumbers(
-  _key: string,
-  value: unknown,
-  context?: { source?: string }
-): unknown {
-  const source = context?.source;
-  if (typeof value !== "number" || source === undefined || !/^-?\d+(?:\.\d+)?$/.test(source)) {
-    return value;
-  }
-  // 1.50 and 1.5 are the same number; so are -0.0 and 0.
-  const digits = source.includes(".") ? source.replace(/\.?0+$/, "") : source;
-  return digits === String(value) || value === 0 ? value : source;
 }
 
 /** A type with its `Nullable(...)` and `LowCardinality(...)` wrappers removed. */
@@ -337,7 +302,7 @@ function responseError(text: string): Error {
 function parseRowLine(text: string): unknown[] | undefined {
   let value: unknown;
   try {
-    value = JSON.parse(text, keepExactNumbers as (key: string, value: unknown) => unknown);
+    value = parseClickHouseJson(text);
   } catch {
     return undefined;
   }
@@ -412,7 +377,7 @@ export function describeSummary(summary: QuerySummary): string | undefined {
  */
 export class ClickHouseConnector implements Connector {
   id: ConnectorType = "clickhouse";
-  name = "ClickHouse";
+  name = DATABASES[this.id].name;
   dsnParser = new ClickHouseDSNParser();
 
   private client?: ClickHouseClient;
@@ -905,7 +870,7 @@ export class ClickHouseConnector implements Connector {
    * operating system's page cache, which the server keeps no hit counters
    * for. What it does cache and count for every MergeTree read is marks (the
    * offsets that turn a primary key range into file positions), so the mark
-   * cache is what `bufferCache` reports, with a note saying so.
+   * cache is what `buffer_cache` reports, with a note saying so.
    *
    * Every table read here needs its own SELECT grant on servers where system
    * tables are not open to all users (`select_from_system_db_requires_grant`,
@@ -973,11 +938,11 @@ export class ClickHouseConnector implements Connector {
         // The two counts are read by separate requests, and a query need not
         // belong to a counted connection (see above), hence the floor.
         idle: Math.max(0, total - active),
-        idleInTransaction: 0,
-        maxConnections: Number.isFinite(maxConnections) && maxConnections > 0 ? maxConnections : null,
-        longestIdleInTransactionSeconds: null,
+        idle_in_transaction: 0,
+        max_connections: Number.isFinite(maxConnections) && maxConnections > 0 ? maxConnections : null,
+        longest_idle_in_transaction_seconds: null,
         // max() over no rows is 0, not NULL.
-        longestActiveQuerySeconds: active > 0 ? Number(processes[0].longest_seconds) : null,
+        longest_active_query_seconds: active > 0 ? Number(processes[0].longest_seconds) : null,
       };
       if (serverSettings === undefined) {
         notReported.push("max_connections");
@@ -990,10 +955,10 @@ export class ClickHouseConnector implements Connector {
       const counts = Object.fromEntries(events.map((row) => [row.event, Number(row.value)]));
       const hits = counts.MarkCacheHits ?? 0;
       const misses = counts.MarkCacheMisses ?? 0;
-      result.bufferCache = {
-        hitRatioPct: computeHitRatioPct(hits + misses, misses),
-        blocksHit: hits,
-        blocksRead: misses,
+      result.buffer_cache = {
+        hit_ratio_pct: computeHitRatioPct(hits + misses, misses),
+        blocks_hit: hits,
+        blocks_read: misses,
       };
       notes.push(
         "buffer_cache is the mark cache: lookups of MergeTree marks served from memory (blocks_hit) or loaded from disk (blocks_read) since the server started. ClickHouse has no buffer pool; table data is cached by the operating system."
@@ -1177,9 +1142,8 @@ export class ClickHouseConnector implements Connector {
       deadline.clear();
     }
 
-    // Decimal columns as text for every user: a server that could not be told
-    // to quote them sends bare numbers, of which keepExactNumbers has already
-    // kept the inexact ones as text.
+    // Decimal columns always return text. Read-only users can receive bare
+    // numbers, and parseClickHouseJson already preserved the inexact ones.
     columnTypes?.forEach((type, column) => {
       if (unwrapType(type).startsWith("Decimal")) {
         for (const row of rows) {

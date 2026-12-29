@@ -1,3 +1,4 @@
+import { ConnectorManager } from "../../connectors/manager.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { z } from "zod";
 import type { SourceConfig, TomlConfig } from "../../types/config.js";
@@ -20,13 +21,15 @@ const customTool = (name: string, source: string) => ({
 });
 
 describe("prepareConfig", () => {
+  const manager = new ConnectorManager();
+
   it("builds the registry and every tool definition without a live server", () => {
     const config: TomlConfig = {
       sources: [sqlite("app"), { id: "cache", type: "redis", dsn: "redis://localhost:6379/0" }],
       tools: [{ name: "execute_sql", source: "app", readonly: true }, customTool("find_row", "app")],
     };
 
-    const prepared = prepareConfig(config);
+    const prepared = prepareConfig(config, manager);
 
     expect([...prepared.sources.values()].map((source) => source.config)).toEqual(config.sources);
     const { definitions } = prepared.tools;
@@ -37,12 +40,12 @@ describe("prepareConfig", () => {
       ["search_objects_cache", "cache"],
     ]);
     // Each definition carries the registry's own settings object for its tool.
-    expect(definitions[0].tool).toBe(prepared.tools.getBuiltinToolConfig("execute_sql", "app"));
+    expect(definitions[0].tool).toBe(prepared.tools.getEnabledToolConfigs("app")[0]);
     expect(definitions[0].config.description).toContain("[READ-ONLY MODE]");
   });
 
   it("names built-in tools by the source count of the configuration it is given", () => {
-    expect(prepareConfig({ sources: [sqlite("app")] }).tools.definitions.map((d) => d.name)).toEqual([
+    expect(prepareConfig({ sources: [sqlite("app")] }, manager).tools.definitions.map((d) => d.name)).toEqual([
       "execute_sql",
       "search_objects",
     ]);
@@ -52,26 +55,40 @@ describe("prepareConfig", () => {
   // when the tools were registered for a client.
   describe("rejects a configuration that could not be registered", () => {
     it("two source ids that normalize to one tool name", () => {
-      expect(() => prepareConfig({ sources: [sqlite("sales-eu"), sqlite("sales_eu")] })).toThrow(
+      expect(() => prepareConfig({ sources: [sqlite("sales-eu"), sqlite("sales_eu")] }, manager)).toThrow(
         "Sources 'sales-eu' and 'sales_eu' both expose a tool named 'execute_sql_sales_eu'"
       );
     });
 
     it("a custom tool whose name the SDK cannot register", () => {
       expect(() =>
-        prepareConfig({ sources: [sqlite("app")], tools: [customTool("constructor", "app")] })
+        prepareConfig({ sources: [sqlite("app")], tools: [customTool("constructor", "app")] }, manager)
       ).toThrow(/^Tool 'constructor' on source 'app' cannot be registered: /);
     });
 
     it("a network source whose settings cannot make a connection string", () => {
       const mysql: SourceConfig = { id: "m", type: "mysql", host: "localhost", database: "app", user: "root" };
-      expect(() => prepareConfig({ sources: [sqlite("app"), mysql] })).toThrow("Source 'm': password is required");
+      expect(() => prepareConfig({ sources: [sqlite("app"), mysql] }, manager)).toThrow("Source 'm': password is required");
+    });
+
+    it("a tool that takes a parameter from the principal, in a file with no principal", () => {
+      const whoami = {
+        name: "whoami",
+        source: "app",
+        description: "The caller",
+        statement: "SELECT ?",
+        parameters: [{ name: "caller", type: "string" as const, from: "principal.id" as const }],
+      };
+
+      expect(() => prepareConfig({ sources: [sqlite("app")], tools: [whoami] }, manager)).toThrow(
+        "Tool 'whoami' on source 'app' takes a parameter from the principal, but the file has no [[principals]]"
+      );
     });
 
     // The loader rejects this one with a message about the file; without the
     // loader in front it still cannot get through.
     it("a source description that is not a string", () => {
-      expect(() => prepareConfig({ sources: [sqlite("app", { description: 123 as unknown as string })] })).toThrow();
+      expect(() => prepareConfig({ sources: [sqlite("app", { description: 123 as unknown as string })] }, manager)).toThrow();
     });
   });
 });
@@ -141,10 +158,11 @@ describe("prepareConfig without the PostgreSQL parser", () => {
     vi.doMock("libpg-query", () => ({
       loadModule: () => Promise.reject(new Error("wasm asset missing")),
     }));
+    const manager = new ConnectorManager();
     const { prepareConfig: prepare } = await import("../prepare.js");
     const postgres: SourceConfig = { id: "pg", type: "postgres", dsn: "postgres://user:secret@localhost:5432/app" };
 
-    expect(() => prepare({ sources: [sqlite("local")] })).not.toThrow();
-    expect(() => prepare({ sources: [sqlite("local"), postgres] })).toThrow("failed to load: wasm asset missing");
+    expect(() => prepare({ sources: [sqlite("local")] }, manager)).not.toThrow();
+    expect(() => prepare({ sources: [sqlite("local"), postgres] }, manager)).toThrow("failed to load: wasm asset missing");
   });
 });

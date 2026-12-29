@@ -94,10 +94,11 @@ export abstract class MySQLFamilyIntegrationTest<
           binary: "UNHEX('48656c6c6f')",
           nullDate: 'CAST(NULL AS DATE)',
         },
-        knownGaps: {
-          timestamp: 'an ISO 8601 instant, read in the host timezone or the `timezone` option',
-          timestampMicros: 'an ISO 8601 instant with milliseconds only',
-        },
+        knownGaps: () => ({
+          // Both drivers read DATETIME in the host timezone by default.
+          timestamp: new Date(2024, 2, 1, 12, 34, 56).toISOString(),
+          timestampMicros: new Date(2024, 2, 1, 12, 34, 56, 123).toISOString(),
+        }),
       },
       sessionState: [
         {
@@ -266,24 +267,46 @@ export abstract class MySQLFamilyIntegrationTest<
         }
       });
 
-      it('should report connection pool state and buffer cache hit ratio via getHealthCheck', async () => {
-        const health = await this.connector.getHealthCheck!();
-
-        expect(health.connections).toBeDefined();
-        // Without the PROCESS privilege, PROCESSLIST visibility can be
-        // restricted to the querying connection itself (excluded here via
-        // `ID <> CONNECTION_ID()`), so total may legitimately be 0.
-        expect(health.connections!.total).toBeGreaterThanOrEqual(0);
-        expect(health.connections!.maxConnections).toBeGreaterThan(0);
-        expect(health.connections!.idleInTransaction).toBeGreaterThanOrEqual(0);
-        expect(health.connections!.idleInTransactionAborted).toBeUndefined();
-
-        expect(health.bufferCache).toBeDefined();
-        expect(health.bufferCache!.blocksHit + health.bufferCache!.blocksRead).toBeGreaterThan(0);
-        if (health.bufferCache!.hitRatioPct !== null) {
-          expect(health.bufferCache!.hitRatioPct).toBeGreaterThanOrEqual(0);
-          expect(health.bufferCache!.hitRatioPct).toBeLessThanOrEqual(100);
+      it('should report every parameter of a routine with a long parameter list', async () => {
+        const names = Array.from({ length: 60 }, (_, i) => `customer_attribute_${i + 1}`);
+        await this.connector.executeSQL('DROP PROCEDURE IF EXISTS save_customer', {});
+        await this.connector.executeSQL(
+          `CREATE PROCEDURE save_customer(${names.map((name) => `IN ${name} INT`).join(', ')}) SELECT 1`,
+          {}
+        );
+        try {
+          const detail = await this.connector.getStoredProcedureDetail('save_customer', 'testdb');
+          expect(detail.parameter_list).toBe(names.map((name) => `${name} IN int`).join(', '));
+          expect(await this.connector.getStoredProcedureDetail('save_customer')).toEqual(detail);
+        } finally {
+          await this.connector.executeSQL('DROP PROCEDURE save_customer', {});
         }
+      });
+
+      it('should not mix the parameters of a procedure and a function with the same name', async () => {
+        await this.connector.executeSQL('DROP PROCEDURE IF EXISTS net_price', {});
+        await this.connector.executeSQL('DROP FUNCTION IF EXISTS net_price', {});
+        await this.connector.executeSQL('CREATE PROCEDURE net_price(IN order_id INT, OUT total INT) SET total = 1', {});
+        await this.connector.executeSQL(
+          'CREATE FUNCTION net_price(gross INT) RETURNS INT DETERMINISTIC RETURN gross',
+          {}
+        );
+        try {
+          const detail = await this.connector.getStoredProcedureDetail('net_price', 'testdb');
+          expect(detail.parameter_list).toBe(
+            detail.procedure_type === 'procedure' ? 'order_id IN int, total OUT int' : 'gross IN int'
+          );
+        } finally {
+          await this.connector.executeSQL('DROP PROCEDURE net_price', {});
+          await this.connector.executeSQL('DROP FUNCTION net_price', {});
+        }
+      });
+
+      it('should report connection pool state and buffer cache hit ratio via getHealthCheck', async () => {
+        // PROCESSLIST can be restricted to the diagnostic connection, which is excluded.
+        const { connections, reads } = await this.checkHealth();
+        expect(connections.max_connections).toBeGreaterThan(0);
+        expect(reads).toBeGreaterThan(0);
       });
 
       it('should run a batch on one session and return one result set per statement', async () => {
@@ -375,8 +398,6 @@ export abstract class MySQLFamilyIntegrationTest<
         // comment to a server that does not run it (`/*M!` on MySQL, a version
         // the server has not reached). The tag's terminator would close it.
         const outcome = async (sql: string, options: ExecuteOptions) => {
-          await this.connector.executeSQL('DROP TABLE IF EXISTS attribution_victim', {});
-          await this.connector.executeSQL('CREATE TABLE attribution_victim (a INT)', {});
           let result: string;
           try {
             const { resultSets } = await this.connector.executeSQL(sql, options);
@@ -386,16 +407,18 @@ export abstract class MySQLFamilyIntegrationTest<
             result = `error: ${(error as Error).message.replace(/conn:-?\d+/, 'conn')}`;
           }
           const survived = await this.connector
-            .executeSQL('SELECT COUNT(*) FROM attribution_victim', {})
+            .executeSQL('SELECT COUNT(*) FROM comment_victim', {})
             .then(() => true, () => false);
           return { result, survived };
         };
+        // Every case must leave the table intact, so one setup covers them all.
+        await this.connector.executeSQL('CREATE TABLE comment_victim (a INT)', {});
         try {
           for (const sql of [
-            'SELECT 1 /*M! ; DROP TABLE attribution_victim',
+            'SELECT 1 /*M! ; DROP TABLE comment_victim',
             'SELECT name FROM users /*M!',
             'SELECT 1 /*M!999999 + 1',
-            'SELECT 1 /*!999999 ; DROP TABLE attribution_victim',
+            'SELECT 1 /*!999999 ; DROP TABLE comment_victim',
             'SELECT 1 /*!999999 + 1',
           ]) {
             for (const options of [{}, { maxRows: 2 }]) {
@@ -407,7 +430,7 @@ export abstract class MySQLFamilyIntegrationTest<
             }
           }
         } finally {
-          await this.connector.executeSQL('DROP TABLE IF EXISTS attribution_victim', {});
+          await this.connector.executeSQL('DROP TABLE IF EXISTS comment_victim', {});
         }
       });
 

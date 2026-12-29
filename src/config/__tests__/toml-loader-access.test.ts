@@ -1,8 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
-import { loadTomlConfig } from "../toml-loader.js";
+import { parseTomlConfig } from "../toml-loader.js";
 import { ACCESS_EXAMPLES, ACCESS_EXAMPLE_BLOCKS } from "../../__fixtures__/access-examples.js";
 
 /**
@@ -11,27 +10,9 @@ import { ACCESS_EXAMPLES, ACCESS_EXAMPLE_BLOCKS } from "../../__fixtures__/acces
  * source is checked later, with the tool registry (grants.test.ts).
  */
 describe("access sections of the configuration file", () => {
-  let dir: string;
-  let configPath: string;
-  let originalArgv: string[];
-
-  beforeEach(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "dbhub-access-"));
-    configPath = path.join(dir, "dbhub.toml");
-    originalArgv = process.argv;
-    process.argv = ["node", "dbhub", `--config=${configPath}`];
-  });
-
-  afterEach(() => {
-    process.argv = originalArgv;
-    vi.unstubAllEnvs();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-
-  const load = (toml: string) => {
-    fs.writeFileSync(configPath, toml);
-    return loadTomlConfig()!;
-  };
+  const configPath = "dbhub.toml";
+  const load = (toml: string) => parseTomlConfig(toml, configPath);
+  afterEach(() => vi.unstubAllEnvs());
 
   /** The message a file is rejected with, without the part that names the file. */
   const rejection = (toml: string): string => {
@@ -92,6 +73,18 @@ describe("access sections of the configuration file", () => {
       expect(access!.iam[0].members).toEqual(["data", "group:data", "data"]);
     });
 
+    it("takes claims that are strings or integers, a string from the environment", () => {
+      vi.stubEnv("ALICE_EMAIL", "alice@example.com");
+      const claims = 'claims = { employee_id = 42, badge = "0042", email = "${ALICE_EMAIL}", A_1 = -7 }';
+
+      expect(load(SOURCE + principal("alice", "alice-token", claims)).access!.principals[0].claims).toEqual({
+        employee_id: 42,
+        badge: "0042",
+        email: "alice@example.com",
+        A_1: -7,
+      });
+    });
+
     it("reads a token from the environment", () => {
       vi.stubEnv("ALICE_TOKEN", "from-the-environment");
       expect(load(SOURCE + principal("alice", "${ALICE_TOKEN}")).access!.principals[0].token).toBe(
@@ -143,7 +136,7 @@ describe("access sections of the configuration file", () => {
       [
         "an unknown field on a principal",
         SOURCE + principal("alice", "alice-token", 'role = "admin"'),
-        "[[principals]] entry 1: unknown field 'role'. Its fields are id, token, description.",
+        "[[principals]] entry 1: unknown field 'role'. Its fields are id, token, description, claims.",
       ],
       [
         "an unknown field on a group",
@@ -221,6 +214,29 @@ describe("access sections of the configuration file", () => {
         SOURCE + principal("alice", "alice-token", "description = 7"),
         "[[principals]] entry 1: 'description' must be a string.",
       ],
+      [
+        "a claim whose variable is unset",
+        SOURCE + principal("alice", "alice-token", 'claims = { email = "${DBHUB_TEST_UNSET_EMAIL}" }'),
+        "[[principals]] entry 1 references unset environment variable(s): DBHUB_TEST_UNSET_EMAIL",
+      ],
+      [
+        "claims that are not a table",
+        SOURCE + principal("alice", "alice-token", "claims = 42"),
+        "[[principals]] entry 1: 'claims' must be a table, such as claims = { employee_id = 42 }.",
+      ],
+      ...["employee-id", "_id", "1st", ""].map((name): [string, string, string] => [
+        `a claim named "${name}"`,
+        SOURCE + principal("alice", "alice-token", `claims = { email = "a@b.c", "${name}" = 42 }`),
+        "[[principals]] entry 1: the name of claim 2 is not valid. Use a letter followed by letters, digits or underscores.",
+      ]),
+      ...['""', '"  "', "true", "4.5", "9007199254740993", "[42]", "{ id = 42 }", "2026-12-28T00:00:00Z"].map(
+        (value): [string, string, string] => [
+          `a claim of ${value}`,
+          SOURCE + principal("alice") + principal("bob", "bob-token", `claims = { employee_id = ${value} }`),
+          "[[principals]] entry 2: claim 'employee_id' must be a nonblank string or an integer. " +
+            "Write an integer beyond 9007199254740991 as a string.",
+        ]
+      ),
       [
         "a group with no members",
         SOURCE + principal("alice") + group("engineering", "[]"),
@@ -358,7 +374,7 @@ describe("access sections of the configuration file", () => {
         [
           "an ID, in an entry that is wrong some other way",
           principal(value, "${ALICE_TOKEN}", 'role = "admin"'),
-          "[[principals]] entry 1: unknown field 'role'. Its fields are id, token, description.",
+          "[[principals]] entry 1: unknown field 'role'. Its fields are id, token, description, claims.",
         ],
         [
           "an ID that is not a valid one",

@@ -2,7 +2,8 @@
  * Configuration types for TOML-based multi-database setup
  */
 
-import type { ConnectorType } from "../connectors/interface.js";
+import type { ConnectorType } from "../connectors/databases.js";
+import type { BuiltinToolName } from "../tools/builtin-tools.js";
 import type { SessionSettings } from "../utils/session-settings.js";
 
 /**
@@ -92,66 +93,51 @@ export interface SourceConfig extends ConnectionParams, SSHConfig {
 }
 
 /**
- * Custom tool parameter configuration
+ * Custom tool parameter the caller supplies
  */
-export interface ParameterConfig {
+export interface CallerParameterConfig {
   name: string;
   type: "string" | "integer" | "float" | "boolean" | "array";
   description: string;
   required?: boolean; // Defaults to true
   default?: any; // Makes parameter optional if set
   allowed_values?: any[]; // Enum constraint
+  from?: undefined; // Set on a bound parameter only
 }
 
 /**
- * Built-in tool configuration for execute_sql
+ * Custom tool parameter DBHub fills in from the principal making the call.
+ * The caller neither sees nor supplies it.
  */
-export interface ExecuteSqlToolConfig {
-  name: "execute_sql"; // Must match BUILTIN_TOOL_EXECUTE_SQL from builtin-tools.ts
+export interface BoundParameterConfig {
+  name: string;
+  type: "string" | "integer";
+  from: "principal.id" | `principal.claims.${string}`;
+}
+
+/**
+ * Custom tool parameter configuration
+ */
+export type ParameterConfig = CallerParameterConfig | BoundParameterConfig;
+
+/** Whether DBHub fills this parameter in from the principal making the call. */
+export function isBoundParameter(param: ParameterConfig): param is BoundParameterConfig {
+  return param.from !== undefined;
+}
+
+export interface BuiltinToolConfig {
+  name: BuiltinToolName;
   source: string;
+  // The TOML loader accepts these only for tools with configurable access.
   readonly?: boolean;
   max_rows?: number;
-}
-
-/**
- * Built-in tool configuration for execute_command (MongoDB sources)
- */
-export interface ExecuteCommandToolConfig {
-  name: "execute_command"; // Must match BUILTIN_TOOL_EXECUTE_COMMAND from builtin-tools.ts
-  source: string;
-  readonly?: boolean;
-  max_rows?: number;
-}
-
-/**
- * Built-in tool configuration for search_objects
- */
-export interface SearchObjectsToolConfig {
-  name: "search_objects"; // Must match BUILTIN_TOOL_SEARCH_OBJECTS from builtin-tools.ts
-  source: string;
-}
-
-/**
- * Built-in tool configuration for explain_sql
- */
-export interface ExplainSqlToolConfig {
-  name: "explain_sql"; // Must match BUILTIN_TOOL_EXPLAIN_SQL from builtin-tools.ts
-  source: string;
-}
-
-/**
- * Built-in tool configuration for health_check
- */
-export interface HealthCheckToolConfig {
-  name: "health_check"; // Must match BUILTIN_TOOL_HEALTH_CHECK from builtin-tools.ts
-  source: string;
 }
 
 /**
  * Custom tool configuration
  */
 export interface CustomToolConfig {
-  name: string; // Must not be, or start with, a built-in tool name (see ALL_BUILTIN_TOOL_NAMES)
+  name: string;
   source: string;
   description: string;
   statement: string;
@@ -161,22 +147,15 @@ export interface CustomToolConfig {
 }
 
 /**
- * Unified tool configuration (discriminated union)
+ * A configured built-in or a custom SQL tool
  */
-export type ToolConfig =
-  | ExecuteSqlToolConfig
-  | ExecuteCommandToolConfig
-  | SearchObjectsToolConfig
-  | ExplainSqlToolConfig
-  | HealthCheckToolConfig
-  | CustomToolConfig;
+export type ToolConfig = BuiltinToolConfig | CustomToolConfig;
 
 /**
  * A `[[tools]]` entry as read from the config file, before validation has
  * established what kind of tool it is: any tool-specific field may or may not
  * be present. Validation reads this view. Once a tool is known to be custom
- * (isCustomToolConfig in tools/builtin-tools.ts) or a particular built-in
- * (ToolRegistry.getBuiltinToolConfig), use the precise type instead.
+ * (isCustomToolConfig in tools/builtin-tools.ts), use the precise type instead.
  */
 export type UnvalidatedToolConfig = Pick<CustomToolConfig, "name" | "source"> &
   Partial<Omit<CustomToolConfig, "name" | "source">>;
@@ -189,6 +168,8 @@ export interface PrincipalConfig {
   id: string;
   token: string;
   description?: string;
+  /** What other systems know this principal by, for parameters with `from`. Grants nothing. */
+  claims?: Record<string, string | number>;
 }
 
 /** A `[[groups]]` entry: a flat list of principal ids. */

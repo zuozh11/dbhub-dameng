@@ -13,11 +13,12 @@ import {
   ExecuteOptions,
   ConnectorConfig,
 } from "../interface.js";
-import { castMySQLJson, MySQLFamilyConnector } from "../mysql-family-connector.js";
+import { DATABASES } from "../databases.js";
+import { castMySQLColumn, MySQLFamilyConnector } from "../mysql-family-connector.js";
 import type { MySQLFamilyQuery } from "../mysql-family-introspection.js";
 import { readMySQLFamilySslMode, type MySQLFamilySslMode } from "../mysql-family-ssl.js";
 import { SafeURL } from "../../utils/safe-url.js";
-import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
+import { assertDSNScheme } from "../../utils/dsn-obfuscate.js";
 import { requireDatabaseInDSN, MissingDatabaseError } from "../../utils/dsn-database.js";
 import { buildMySQLSessionStatement } from "../../utils/session-settings.js";
 import {
@@ -72,14 +73,7 @@ class MySQLDSNParser implements DSNParser {
     const timezone = config?.timezone;
     const charset = config?.charset;
     const collation = config?.collation;
-    // Basic validation
-    if (!this.isValidDSN(dsn)) {
-      const obfuscatedDSN = obfuscateDSNPassword(dsn);
-      const expectedFormat = this.getSampleDSN();
-      throw new Error(
-        `Invalid MySQL DSN format.\nProvided: ${obfuscatedDSN}\nExpected: ${expectedFormat}`
-      );
-    }
+    assertDSNScheme(dsn, "mysql");
 
     try {
       // Use the SafeURL helper instead of the built-in URL
@@ -91,16 +85,12 @@ class MySQLDSNParser implements DSNParser {
 
       const config: mysql.PoolOptions = {
         host: url.hostname,
-        port: url.port ? parseInt(url.port) : 3306,
+        port: url.port ? parseInt(url.port) : DATABASES.mysql.port,
         database,
         user: url.username,
         password: url.password,
         multipleStatements: true, // Enable native multi-statement support
         supportBigNumbers: true, // Return BIGINT as string when value exceeds Number.MAX_SAFE_INTEGER
-        // DATE has no time or zone. As a JS Date it becomes midnight in `timezone`
-        // (the host's zone when unset), which serializes as the previous day
-        // when that zone is east of UTC.
-        dateStrings: ["DATE"],
       };
 
       // Read from the raw DSN: a present-but-empty sslmode must be rejected,
@@ -166,18 +156,6 @@ class MySQLDSNParser implements DSNParser {
       throw new Error(
         `Failed to parse MySQL DSN: ${error instanceof Error ? error.message : String(error)}`
       );
-    }
-  }
-
-  getSampleDSN(): string {
-    return "mysql://root:password@localhost:3306/mysql?sslmode=require";
-  }
-
-  isValidDSN(dsn: string): boolean {
-    try {
-      return dsn.startsWith('mysql://');
-    } catch (error) {
-      return false;
     }
   }
 }
@@ -464,7 +442,7 @@ function isRefusedByServer(error: unknown): boolean {
  */
 export class MySQLConnector extends MySQLFamilyConnector {
   id = "mysql" as const;
-  name = "MySQL";
+  name = DATABASES[this.id].name;
   dsnParser = new MySQLDSNParser();
 
   private pool: mysql.Pool | null = null;
@@ -615,7 +593,10 @@ export class MySQLConnector extends MySQLFamilyConnector {
       // Engine-level read-only backstop (shared with MariaDB); see
       // withReadOnlyTransaction for the semantics and the TiDB/Doris caveats.
       return await withReadOnlyTransaction(
-        conn,
+        // The same mysql2 timer as on the query below. It starts when the
+        // statement is sent, so the setup of a new connection, queued ahead of
+        // it, keeps its own limit (see setUpEveryConnection).
+        { query: (statement) => conn.query({ sql: statement, timeout }) },
         options.readonly,
         this.readOnlyBackstop,
         () =>
@@ -628,7 +609,7 @@ export class MySQLConnector extends MySQLFamilyConnector {
               sql: processedSQL,
               timeout,
               rowsAsArray: true,
-              typeCast: castMySQLJson,
+              typeCast: castMySQLColumn,
             };
             return (
               parameters && parameters.length > 0

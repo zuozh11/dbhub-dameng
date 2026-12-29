@@ -1,7 +1,7 @@
 import type { ExplainStmt, Node, ParseResult, SqlError } from "libpg-query";
-import type { StatementClass } from "./sql-access-policy.js";
+import { stricterClass, type StatementClass } from "./statement-class.js";
 import { readOnlyRules } from "./read-only-rules.js";
-import { dropCommentOnlyStatements, splitSQLStatements } from "./sql-parser.js";
+import { splitSQLStatements } from "./sql-parser.js";
 
 // Loaded at import so that classification can stay synchronous. A failure is
 // kept rather than thrown here: it must not become an SQL verdict, and it must
@@ -34,7 +34,6 @@ export function assertPostgresParserLoaded(): void {
   loadedParser();
 }
 
-const severity: Record<StatementClass, number> = { read: 0, dml: 1, ddl: 2, admin: 3, unknown: 4 };
 const restrictedFunctions: ReadonlySet<string> = new Set(readOnlyRules.postgres.functions);
 const ddlNodes = new Set([
   "CreateStmt",
@@ -64,7 +63,8 @@ const ddlNodes = new Set([
   "CommentStmt",
 ]);
 
-export const postgresExplainOptions = new Set([
+/** EXPLAIN options that only shape the plan output. Shared by the parser and keyword checks. */
+export const nonExecutingExplainOptions: ReadonlySet<string> = new Set([
   "verbose",
   "costs",
   "settings",
@@ -78,12 +78,8 @@ export const postgresExplainOptions = new Set([
   "format",
 ]);
 
-function strictest(a: StatementClass, b: StatementClass): StatementClass {
-  return severity[a] >= severity[b] ? a : b;
-}
-
 /** The parse of `sql`, or the parser's own error when it cannot read it. */
-function parseOrError(sql: string): { parsed: ParseResult } | { error: SqlError } {
+export function parsePostgresSQLWithError(sql: string): { parsed: ParseResult } | { error: SqlError } {
   const pg = loadedParser();
   try {
     return { parsed: pg.parseSync(sql) };
@@ -95,7 +91,7 @@ function parseOrError(sql: string): { parsed: ParseResult } | { error: SqlError 
 
 export function parsePostgresSQL(sql: string): ParseResult | null {
   if (!sql.trim()) return null;
-  const outcome = parseOrError(sql);
+  const outcome = parsePostgresSQLWithError(sql);
   return "parsed" in outcome ? outcome.parsed : null;
 }
 
@@ -129,13 +125,13 @@ export function countQuestionMarkOperators(sql: string): number {
  */
 export function postgresSyntaxError(sql: string): string | null {
   if (!sql.trim()) return null;
-  const whole = parseOrError(sql);
+  const whole = parsePostgresSQLWithError(sql);
   if ("error" in whole) {
     const position = whole.error.sqlDetails?.cursorPosition ?? 0;
     return position > 0 ? `${whole.error.message} (position ${position + 1})` : whole.error.message;
   }
   for (const piece of splitSQLStatements(sql, "postgres")) {
-    const outcome = parseOrError(piece);
+    const outcome = parsePostgresSQLWithError(piece);
     if ("error" in outcome) return outcome.error.message;
   }
   return null;
@@ -156,7 +152,7 @@ function explainExecutes(stmt: ExplainStmt): boolean {
             : value && "Boolean" in value
               ? value.Boolean.boolval === true
               : true;
-    } else if (!postgresExplainOptions.has(def.defname ?? "")) {
+    } else if (!nonExecutingExplainOptions.has(def.defname ?? "")) {
       return true;
     }
   }
@@ -189,18 +185,15 @@ function callsRestrictedFunction(node: Node): boolean {
 // statement is rather than whether a read-only tool may run it.
 function classifyChildren(value: unknown, restrictFunctions: boolean): StatementClass {
   if (!value || typeof value !== "object") return "read";
-  if (Array.isArray(value))
-    return value.reduce<StatementClass>(
-      (result, child) => strictest(result, classifyChildren(child, restrictFunctions)),
-      "read"
-    );
-  const object = value as Record<string, unknown>;
-  const node = value as Node;
-  if (restrictFunctions && callsRestrictedFunction(node)) return "admin";
-  if (Object.keys(object).some((key) => key.endsWith("Stmt") && key[0] === key[0].toUpperCase()))
-    return classifyNode(node, restrictFunctions);
-  return Object.values(object).reduce<StatementClass>(
-    (result, child) => strictest(result, classifyChildren(child, restrictFunctions)),
+  if (!Array.isArray(value)) {
+    const node = value as Node;
+    if (restrictFunctions && callsRestrictedFunction(node)) return "admin";
+    if (Object.keys(value).some((key) => key.endsWith("Stmt") && key[0] === key[0].toUpperCase()))
+      return classifyNode(node, restrictFunctions);
+  }
+  const children = Array.isArray(value) ? value : Object.values(value);
+  return children.reduce<StatementClass>(
+    (result, child) => stricterClass(result, classifyChildren(child, restrictFunctions)),
     "read"
   );
 }
@@ -220,16 +213,16 @@ function classifyNode(node: Node, restrictFunctions = true): StatementClass {
       : restrictFunctions && select.lockingClause?.length
         ? "dml"
         : "read";
-    let result = strictest(baseClass, classifyChildren(select, restrictFunctions));
+    let result = stricterClass(baseClass, classifyChildren(select, restrictFunctions));
     // Set-operation branches are unwrapped SelectStmt objects in PostgreSQL's AST.
     for (const branch of [larg, rarg]) {
-      if (branch) result = strictest(result, classifyNode({ SelectStmt: branch }, restrictFunctions));
+      if (branch) result = stricterClass(result, classifyNode({ SelectStmt: branch }, restrictFunctions));
     }
     return result;
   }
   if ("VariableShowStmt" in node) return "read";
   if ("InsertStmt" in node || "UpdateStmt" in node || "DeleteStmt" in node || "MergeStmt" in node) {
-    return strictest("dml", classifyChildren(Object.values(node), restrictFunctions));
+    return stricterClass("dml", classifyChildren(Object.values(node), restrictFunctions));
   }
   if ("GrantStmt" in node || "GrantRoleStmt" in node) return "admin";
   if (Object.keys(node).some((key) => ddlNodes.has(key))) return "ddl";
@@ -245,7 +238,7 @@ function classifyText(sql: string): StatementClass | null {
   if (!parsed) return "unknown";
   if (!parsed.stmts?.length) return null;
   return parsed.stmts.reduce<StatementClass>(
-    (result, raw) => strictest(result, raw.stmt ? classifyNode(raw.stmt) : "unknown"),
+    (result, raw) => stricterClass(result, raw.stmt ? classifyNode(raw.stmt) : "unknown"),
     "read"
   );
 }
@@ -262,7 +255,7 @@ export function classifyPostgresSQL(sql: string): StatementClass {
   const whole = classifyText(sql);
   if (whole === null) return "unknown";
   return splitSQLStatements(sql, "postgres").reduce<StatementClass>(
-    (result, piece) => strictest(result, classifyText(piece) ?? "read"),
+    (result, piece) => stricterClass(result, classifyText(piece) ?? "read"),
     whole
   );
 }
@@ -276,42 +269,9 @@ export function classifyPostgresSQL(sql: string): StatementClass {
  */
 export function isPostgresSelect(sql: string): boolean | null {
   if (!sql.trim()) return false;
-  const outcome = parseOrError(sql);
+  const outcome = parsePostgresSQLWithError(sql);
   if ("error" in outcome) return null;
   const { stmts } = outcome.parsed;
   const node = stmts?.length === 1 ? stmts[0].stmt : undefined;
   return !!node && "SelectStmt" in node && classifyNode(node, false) === "read";
-}
-
-/** Validate the exact EXPLAIN text that the tool will send to PostgreSQL. */
-export function validatePostgresExplain(sql: string): string | null {
-  const input = parsePostgresSQL(sql);
-  if (input?.stmts?.some((raw) => raw.stmt && "ExplainStmt" in raw.stmt)) {
-    return "explain_sql input must not itself start with EXPLAIN";
-  }
-  const explain = `EXPLAIN ${sql}`;
-  const outcome = parseOrError(explain);
-  if ("error" in outcome) {
-    return `explain_sql requires valid PostgreSQL EXPLAIN syntax: ${outcome.error.message}`;
-  }
-  const { parsed } = outcome;
-  // The connector runs each piece splitSQLStatements produces that holds SQL,
-  // so it must see the one statement the parser does.
-  const pieces = dropCommentOnlyStatements(splitSQLStatements(explain, "postgres"), "postgres");
-  if (parsed.stmts?.length !== 1 || pieces.length !== 1) {
-    return "explain_sql only supports a single SQL statement";
-  }
-  const node = parsed.stmts[0].stmt;
-  if (!node || !("ExplainStmt" in node)) return "explain_sql requires an EXPLAIN statement";
-  for (const option of node.ExplainStmt.options ?? []) {
-    const name = "DefElem" in option ? option.DefElem.defname : undefined;
-    if (name === "analyze")
-      return "explain_sql does not support ANALYZE (it must never execute the statement)";
-    if (!name || !postgresExplainOptions.has(name)) {
-      return (
-        "explain_sql only accepts these EXPLAIN options: " + [...postgresExplainOptions].join(", ")
-      );
-    }
-  }
-  return null;
 }

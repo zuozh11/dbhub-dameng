@@ -115,6 +115,11 @@ export interface components {
         /** @description MCP tool available for a data source */
         Tool: {
             /**
+             * @description Built-in name without any source suffix, or custom for a user-defined SQL tool
+             * @enum {string}
+             */
+            kind: "execute_sql" | "execute_command" | "search_objects" | "explain_sql" | "health_check" | "custom";
+            /**
              * @description Tool name
              * @example execute_sql_prod_pg
              */
@@ -131,13 +136,31 @@ export interface components {
              * @example SELECT * FROM users WHERE id = $1
              */
             statement?: string;
+            /** @description Where the parameters of a custom tool go in its statement, in order */
+            placeholders?: {
+                /**
+                 * @description Index of the placeholder's first character, in UTF-16 code units
+                 * @example 31
+                 */
+                start: number;
+                /**
+                 * @description Index just past the placeholder's last character
+                 * @example 33
+                 */
+                end: number;
+                /**
+                 * @description Name of the parameter that takes its place
+                 * @example id
+                 */
+                parameter: string;
+            }[];
             /**
-             * @description Whether the tool is restricted to read-only operations (execute_sql and custom tools only)
+             * @description Whether the tool is restricted to read-only operations
              * @example true
              */
             readonly?: boolean;
             /**
-             * @description Maximum number of rows returned by SELECT queries (execute_sql and custom tools only)
+             * @description Configured result limit for SQL queries or database commands
              * @example 1000
              */
             max_rows?: number;
@@ -155,7 +178,7 @@ export interface components {
              */
             type: string;
             /**
-             * @description Whether the parameter is required
+             * @description Whether the caller must supply the parameter. False when `from` is set
              * @example true
              */
             required: boolean;
@@ -164,6 +187,11 @@ export interface components {
              * @example SQL query or multiple SQL statements to execute (separated by semicolons)
              */
             description: string;
+            /**
+             * @description Set on a custom tool's parameter that DBHub fills in from the named principal making the call. It says where the value comes from, never the value. Only a named HTTP principal can call such a tool
+             * @example principal.claims.employee_id
+             */
+            from?: string;
         };
         Error: {
             /**

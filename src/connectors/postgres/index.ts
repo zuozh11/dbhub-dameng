@@ -14,10 +14,11 @@ import {
   ConnectorConfig,
   HealthCheckResult,
 } from "../interface.js";
-import { toNullableNumber } from "../health-check-utils.js";
+import { DATABASES } from "../databases.js";
+import { connectionMetrics, toNullableNumber } from "../health-check-utils.js";
 import { SafeURL, rawQueryParamValues } from "../../utils/safe-url.js";
-import { obfuscateDSNPassword } from "../../utils/dsn-obfuscate.js";
-import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
+import { assertDSNScheme } from "../../utils/dsn-obfuscate.js";
+import { flagTruncation, limitRows } from "../../utils/sql-row-limiter.js";
 import { quoteIdentifier } from "../../utils/identifier-quoter.js";
 import { appendSqlComment, prepareSqlBatch } from "../../utils/sql-comment.js";
 import { dropCommentOnlyStatements } from "../../utils/sql-parser.js";
@@ -103,14 +104,7 @@ class PostgresDSNParser implements DSNParser {
     const connectionTimeoutSeconds = config?.connectionTimeoutSeconds;
     const queryTimeoutSeconds = config?.queryTimeoutSeconds;
     const poolMaxConnections = config?.poolMaxConnections;
-    // Basic validation
-    if (!this.isValidDSN(dsn)) {
-      const obfuscatedDSN = obfuscateDSNPassword(dsn);
-      const expectedFormat = this.getSampleDSN();
-      throw new Error(
-        `Invalid PostgreSQL DSN format.\nProvided: ${obfuscatedDSN}\nExpected: ${expectedFormat}`
-      );
-    }
+    assertDSNScheme(dsn, "postgres");
 
     try {
       // Use the SafeURL helper instead of the built-in URL
@@ -119,7 +113,7 @@ class PostgresDSNParser implements DSNParser {
 
       const poolConfig: pg.PoolConfig = {
         host: url.hostname,
-        port: url.port ? parseInt(url.port) : 5432,
+        port: url.port ? parseInt(url.port) : DATABASES.postgres.port,
         database: url.database,
         user: url.username,
         password: config?.password ?? url.password,
@@ -263,18 +257,6 @@ class PostgresDSNParser implements DSNParser {
       );
     }
   }
-
-  getSampleDSN(): string {
-    return "postgres://postgres:password@localhost:5432/postgres?sslmode=require";
-  }
-
-  isValidDSN(dsn: string): boolean {
-    try {
-      return dsn.startsWith('postgres://') || dsn.startsWith('postgresql://');
-    } catch (error) {
-      return false;
-    }
-  }
 }
 
 /**
@@ -282,7 +264,7 @@ class PostgresDSNParser implements DSNParser {
  */
 export class PostgresConnector implements Connector {
   id: ConnectorType = "postgres";
-  name = "PostgreSQL";
+  name = DATABASES[this.id].name;
   dsnParser = new PostgresDSNParser();
 
   private pool: pg.Pool | null = null;
@@ -648,24 +630,13 @@ export class PostgresConnector implements Connector {
         ),
       ]);
 
-      const conn = connectionsResult.rows[0];
       const cache = bufferCacheResult.rows[0];
-
       return {
-        connections: {
-          total: Number(conn.total),
-          active: Number(conn.active),
-          idle: Number(conn.idle),
-          idleInTransaction: Number(conn.idle_in_transaction),
-          idleInTransactionAborted: Number(conn.idle_in_transaction_aborted),
-          maxConnections: Number(maxConnectionsResult.rows[0].max_connections),
-          longestIdleInTransactionSeconds: toNullableNumber(conn.longest_idle_in_transaction_seconds),
-          longestActiveQuerySeconds: toNullableNumber(conn.longest_active_query_seconds),
-        },
-        bufferCache: {
-          hitRatioPct: toNullableNumber(cache.hit_ratio_pct),
-          blocksHit: Number(cache.blks_hit),
-          blocksRead: Number(cache.blks_read),
+        connections: connectionMetrics(connectionsResult.rows[0], maxConnectionsResult.rows[0].max_connections),
+        buffer_cache: {
+          hit_ratio_pct: toNullableNumber(cache.hit_ratio_pct),
+          blocks_hit: Number(cache.blks_hit),
+          blocks_read: Number(cache.blks_read),
         },
       };
     } finally {
@@ -779,17 +750,7 @@ export class PostgresConnector implements Connector {
     }
   }
 
-
-  /**
-   * Runs one statement of execute_sql and returns its rows as objects.
-   *
-   * node-postgres's default row objects are keyed by column name, so a result
-   * with a repeated name (`SELECT count(*), count(*) FILTER (...)`) keeps only
-   * the last value (bytebase/dbhub#484). The rows are fetched positionally
-   * (`rowMode: 'array'`) and rebuilt from `result.fields`, which lists every
-   * column, with repeated names suffixed `_1`, `_2`, ... (see result-columns.ts).
-   * A result without field metadata (a test double) is passed through as is.
-   */
+  /** Fetch by position so repeated column names survive. */
   private static async queryRows(
     client: pg.PoolClient,
     text: string,
@@ -801,12 +762,7 @@ export class PostgresConnector implements Connector {
       rowMode: "array",
     });
     const positional = result.rows ?? [];
-    const rows = Array.isArray(result.fields)
-      ? objectRows(
-          result.fields.map((field) => field.name),
-          positional
-        )
-      : positional;
+    const rows = Array.isArray(result.fields) ? objectRows(result.fields, positional) : positional;
     return { rows, rowCount: result.rowCount ?? rows.length };
   }
 
@@ -851,11 +807,7 @@ export class PostgresConnector implements Connector {
         }
         for (const statement of statements) {
           // Apply maxRows limit (with a truncation probe row) to SELECT queries if specified
-          const { sql: processedStatement, probeApplied } = SQLRowLimiter.applyMaxRowsWithTruncationProbe(
-            statement,
-            options.maxRows,
-            "postgres"
-          );
+          const { sql: processedStatement, probeApplied } = limitRows(statement, options.maxRows, "postgres");
 
           const { rows, rowCount } = await PostgresConnector.queryRows(
             client,
@@ -863,7 +815,7 @@ export class PostgresConnector implements Connector {
             isSingleStatement ? parameters : undefined
           );
           const resultSet: SQLResultSet = { sql: statement, rows, rowCount };
-          SQLRowLimiter.flagTruncation(resultSet, options.maxRows, probeApplied);
+          flagTruncation(resultSet, options.maxRows, probeApplied);
           resultSets.push(resultSet);
         }
         if (inTransaction) {

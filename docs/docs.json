@@ -64,6 +64,7 @@
         "searchable": true,
         "pages": [
           "blog",
+          "blog/blood-sqlite-compatibility",
           "blog/dbhub-2-8-0",
           "blog/dbhub-2-7-0",
           "blog/dbhub-2-6-0",
@@ -167,6 +168,9 @@
     }
   },
   "integrations": {
+    "ga4": {
+      "measurementId": "G-VKS65PB3LY"
+    },
     "plausible": {
       "domain": "dbhub.ai"
     }

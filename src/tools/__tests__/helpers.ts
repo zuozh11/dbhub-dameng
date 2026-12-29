@@ -1,13 +1,10 @@
-/**
- * Shared arrangement for the tool handler unit tests. Every file using it must
- * `vi.mock('../../connectors/manager.js')` itself (vi.mock is per test file).
- */
 import { describe, it, expect, vi } from 'vitest';
 import { buildAccessState } from '../../access/grants.js';
-import { setLiveConfig, type Source } from '../../config/live.js';
+import type { Source } from '../../config/live.js';
 import { requestStore } from '../../requests/index.js';
 import type { Connector, ConnectorType } from '../../connectors/interface.js';
 import type { ToolRegistry } from '../registry.js';
+import { needsPrincipal } from '../builtin-tools.js';
 import type { SourceConfig, ToolConfig } from '../../types/config.js';
 import type { ToolBinding } from '../../utils/tool-handler-helpers.js';
 
@@ -48,34 +45,46 @@ export const parseToolResponse = (response: any) => JSON.parse(response.content[
  * source takes its id from the tool and its type from the connector unless
  * `source` says otherwise; `name` is the name the tool is exposed under.
  * `grantedTo` names principals the live configuration grants the tool to, for
- * a call made as one of them (see `asPrincipal`).
+ * a call made as one of them (see `asPrincipal`), and `claims` what each has.
  */
 export function bindTool<T extends ToolConfig>(
   connector: Connector,
   tool: T,
-  { name = tool.name, source = {}, grantedTo = [] }: { name?: string; source?: Partial<SourceConfig>; grantedTo?: string[] } = {}
-): ToolBinding<T> {
+  {
+    name = tool.name,
+    source = {},
+    grantedTo = [],
+    claims,
+  }: {
+    name?: string;
+    source?: Partial<SourceConfig>;
+    grantedTo?: string[];
+    claims?: Record<string, string | number>;
+  } = {}
+) {
   const bound: Source = {
     config: { id: tool.source, type: connector.id, ...source },
     connection: { connector },
   };
   const tools = {
     getEnabledToolConfigs: (sourceId: string) => (sourceId === bound.config.id ? [tool] : []),
+    getToolsNeedingPrincipal: () => [tool].filter(needsPrincipal),
   } as unknown as ToolRegistry;
   const access =
     grantedTo.length === 0
       ? undefined
       : buildAccessState(
           {
-            principals: grantedTo.map((id) => ({ id, token: `${id}-token` })),
+            principals: grantedTo.map((id) => ({ id, token: `${id}-token`, claims })),
             groups: [],
             iam: [{ source: bound.config.id, tools: [tool.name], members: grantedTo }],
           },
           tools,
           []
         );
-  setLiveConfig({ sources: new Map([[bound.config.id, bound]]), tools, access });
-  return { name, source: bound, tool };
+  const current = { sources: new Map([[bound.config.id, bound]]), tools, access };
+  const manager = { configIfLive: current, connect: vi.fn<() => Promise<void>>().mockResolvedValue(undefined) };
+  return { name, manager, source: bound, tool } satisfies ToolBinding<T>;
 }
 
 /** What a handler is given for a call the HTTP middleware found to be a named principal's. */

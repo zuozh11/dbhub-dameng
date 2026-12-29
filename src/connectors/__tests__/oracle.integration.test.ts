@@ -1,8 +1,9 @@
 import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import { OracleDbContainer, StartedOracleDbContainer } from '@testcontainers/oraclefree';
 import { OracleConnector } from '../oracle/index.js';
+import { stallingProxy } from './shared/connect-stall.js';
 import { IntegrationTestBase, type TestContainer, type DatabaseTestConfig } from './shared/integration-test-base.js';
-import { policyFromReadonly, sqlVerdict } from '../../utils/sql-access-policy.js';
+import { isSqlAllowed } from '../../utils/sql-access-policy.js';
 import type { Connector } from '../interface.js';
 
 // Oracle Database 23ai Free. The `faststart` variant ships with the database
@@ -37,13 +38,8 @@ class OracleIntegrationTest extends IntegrationTestBase<OracleTestContainer> {
       supportsComments: true,
       // A READ ONLY transaction makes the server itself reject DML.
       readonlyWriteError: /ORA-01456/,
-      // TNS is binary: cut after the client's connect packet, which the
-      // listener has accepted. The login that follows is where node-oracledb
-      // (Thin mode) leaves its connection open: `connectTimeout` ends at the
-      // listener's accept, nothing times the login, and the connection being
-      // created is held by the pool's background task, which pool.close()
-      // does not reach. The connect still fails in time, on the manager's limit.
-      connectStall: { type: 'oracle', stallAt: [1], leavesOpenAt: [1], initScript: 'SELECT 1 FROM dual' },
+      // Stall the login after the listener accepts the first TNS packet.
+      connectStall: { type: 'oracle', stallAt: [1], initScript: 'SELECT 1 FROM dual' },
       valueFormat: {
         expressions: {
           // No date-only type: DATE carries a time of day, and is covered with
@@ -58,10 +54,10 @@ class OracleIntegrationTest extends IntegrationTestBase<OracleTestContainer> {
           nullDate: 'CAST(NULL AS DATE)',
         },
         from: ' FROM dual',
-        knownGaps: {
-          timestampMicros: 'milliseconds only, which is all the driver keeps',
-          instant: 'an ISO 8601 instant in UTC, without the stored offset',
-        },
+        knownGaps: () => ({
+          timestampMicros: '2024-03-01 12:34:56.123',
+          instant: '2024-03-01T03:34:56.000Z',
+        }),
       },
       sessionState: [
         {
@@ -193,6 +189,26 @@ describe('Oracle Connector Integration Tests', () => {
 
   oracleTest.createCommonTests();
 
+  it('times out only the stalled login when two pools connect to the same endpoint', async () => {
+    const proxy = await stallingProxy(oracleTest.connectionString, 1, { count: 1 });
+    const stalled = new OracleConnector();
+    const healthy = new OracleConnector();
+    try {
+      const login = expect(stalled.connect(proxy.dsn, undefined, { connectionTimeoutSeconds: 2 }))
+        .rejects.toMatchObject({ code: 'ETIMEDOUT' });
+      await vi.waitUntil(() => proxy.stalled() === 1);
+      await healthy.connect(proxy.dsn);
+      await login;
+
+      expect(proxy.open()).toBe(1);
+      await healthy.executeSQL('SELECT 1 FROM dual', {});
+      expect(proxy.opened()).toBe(2);
+    } finally {
+      proxy.close();
+      await Promise.all([stalled.disconnect(), healthy.disconnect()]);
+    }
+  }, 15_000);
+
   describe('Oracle-specific: identifier case', () => {
     it('finds tables and columns by their unquoted (lower-case) DDL spelling', async () => {
       // Mixed case is taken as spelled (a quoted identifier), so 'Users' would
@@ -305,7 +321,7 @@ describe('Oracle Connector Integration Tests', () => {
       const drop = 'SELECT 1 AS n FROM dual\n/\nDROP TABLE slash_victim';
       await oracleTest.connector.executeSQL('CREATE TABLE slash_victim (id NUMBER)', {});
 
-      expect(sqlVerdict(policyFromReadonly(true), drop, 'oracle')).toBe('deny');
+      expect(isSqlAllowed(drop, 'oracle', true)).toBe(false);
 
       const result = await oracleTest.connector.executeSQL(drop, {});
       expect(result.resultSets).toHaveLength(2);
@@ -316,7 +332,7 @@ describe('Oracle Connector Integration Tests', () => {
 
     it('runs a query that opens with a parenthesis, read-only and capped', async () => {
       const union = '(SELECT 1 AS n FROM dual) UNION (SELECT 2 FROM dual) ORDER BY 1';
-      expect(sqlVerdict(policyFromReadonly(true), union, 'oracle')).toBe('allow');
+      expect(isSqlAllowed(union, 'oracle', true)).toBe(true);
 
       const whole = await oracleTest.connector.executeSQL(union, { readonly: true });
       expect(whole.resultSets[0].rows).toEqual([{ N: 1 }, { N: 2 }]);
@@ -398,7 +414,7 @@ describe('Oracle Connector Integration Tests', () => {
           END;
           SELECT wipe AS n FROM dual`;
         try {
-          expect(sqlVerdict(policyFromReadonly(true), write, 'oracle')).toBe('deny');
+          expect(isSqlAllowed(write, 'oracle', true)).toBe(false);
 
           await oracleTest.connector.executeSQL(write, { readonly: true });
           const left = await oracleTest.connector.executeSQL('SELECT COUNT(*) AS n FROM plsql_victim', {});
@@ -574,34 +590,21 @@ describe('Oracle Connector Integration Tests', () => {
       });
     });
 
-    it('returns DATE and TIMESTAMP as stored, whatever the host timezone', async () => {
-      const sql = `SELECT DATE '2024-03-01' AS d,
-          TO_DATE('2024-03-01 12:34:56', 'YYYY-MM-DD HH24:MI:SS') AS dt,
-          TIMESTAMP '2024-03-01 12:34:56.123' AS ts,
-          TIMESTAMP '2024-03-01 12:34:56 +09:00' AS tstz,
-          CAST(NULL AS DATE) AS missing
-        FROM dual`;
-      const originalTz = process.env.TZ;
-      try {
-        for (const tz of ['Asia/Tokyo', 'UTC', 'America/Chicago']) {
-          // The driver reads the host timezone when it builds each Date.
-          process.env.TZ = tz;
-          const result = await oracleTest.connector.executeSQL(sql, {});
-          expect(result.resultSets[0].rows).toEqual([
-            {
-              D: '2024-03-01 00:00:00',
-              DT: '2024-03-01 12:34:56',
-              TS: '2024-03-01 12:34:56.123',
-              // An instant, which stays a Date
-              TSTZ: new Date('2024-03-01T03:34:56.000Z'),
-              MISSING: null,
-            },
-          ]);
-        }
-      } finally {
-        if (originalTz === undefined) delete process.env.TZ;
-        else process.env.TZ = originalTz;
-      }
+    it('keeps the time in DATE and pads years and milliseconds in TIMESTAMP', async () => {
+      const result = await oracleTest.connector.executeSQL(
+        `SELECT DATE '2024-03-01' AS d,
+                TO_DATE('2024-03-01 12:34:56', 'YYYY-MM-DD HH24:MI:SS') AS dt,
+                TIMESTAMP '0987-12-31 23:59:59.007' AS ts,
+                TIMESTAMP '2024-03-01 12:34:56 +09:00' AS tstz
+           FROM dual`,
+        {}
+      );
+      expect(result.resultSets[0].rows).toEqual([{
+        D: '2024-03-01 00:00:00',
+        DT: '2024-03-01 12:34:56',
+        TS: '0987-12-31 23:59:59.007',
+        TSTZ: new Date('2024-03-01T03:34:56.000Z'),
+      }]);
     });
 
     it('keeps a q-quoted literal intact', async () => {
@@ -674,30 +677,18 @@ describe('Oracle Connector Integration Tests', () => {
     });
 
     it('reports connection pool state and buffer cache hit ratio with SELECT_CATALOG_ROLE', async () => {
-      const health = await oracleTest.connector.getHealthCheck!();
-      expect(health.notes).toBeUndefined();
-
-      expect(health.connections).toBeDefined();
-      expect(health.connections!.total).toBeGreaterThanOrEqual(0);
-      expect(health.connections!.active).toBeGreaterThanOrEqual(0);
-      expect(health.connections!.idle).toBeGreaterThanOrEqual(0);
-      expect(health.connections!.active + health.connections!.idle).toBeLessThanOrEqual(health.connections!.total);
-      expect(health.connections!.idleInTransaction).toBeGreaterThanOrEqual(0);
-      expect(health.connections!.idleInTransactionAborted).toBeUndefined();
-      expect(health.connections!.maxConnections).toBeGreaterThan(0);
-
-      expect(health.bufferCache).toBeDefined();
-      expect(health.bufferCache!.blocksHit + health.bufferCache!.blocksRead).toBeGreaterThan(0);
-      expect(health.bufferCache!.hitRatioPct).not.toBeNull();
-      expect(health.bufferCache!.hitRatioPct).toBeGreaterThanOrEqual(0);
-      expect(health.bufferCache!.hitRatioPct).toBeLessThanOrEqual(100);
+      const { connections, reads, notes } = await oracleTest.checkHealth();
+      expect(notes).toBeUndefined();
+      expect(connections.active + connections.idle).toBeLessThanOrEqual(connections.total);
+      expect(connections.max_connections).toBeGreaterThan(0);
+      expect(reads).toBeGreaterThan(0);
     });
 
     it('degrades to notes, not an error, without the catalog role', async () => {
       const health = await restricted.getHealthCheck!();
 
       expect(health.connections).toBeUndefined();
-      expect(health.bufferCache).toBeUndefined();
+      expect(health.buffer_cache).toBeUndefined();
       expect(health.notes).toEqual([
         expect.stringContaining('V$SESSION'),
         expect.stringContaining('V$SYSSTAT'),

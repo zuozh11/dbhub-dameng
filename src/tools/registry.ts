@@ -1,14 +1,16 @@
 import { isDeepStrictEqual } from "node:util";
 import type {
-  ParameterConfig,
+  CustomToolConfig,
   SourceConfig,
   TomlConfig,
   ToolConfig,
   UnvalidatedToolConfig,
 } from "../types/config.js";
-import { ALL_BUILTIN_TOOL_NAMES, defaultBuiltinTools, isBuiltinToolName, type BuiltinToolName } from "./builtin-tools.js";
+import { builtinToolNames, defaultBuiltinTools, isBuiltinToolName, needsPrincipal } from "./builtin-tools.js";
+import { validateCustomParameters } from "./custom-tool-parameters.js";
 import { isSqlConnectorType } from "../connectors/interface.js";
-import { validateParameters } from "../utils/parameter-mapper.js";
+import { resolveSourceType } from "../utils/dsn-obfuscate.js";
+import { validatePlaceholders } from "../utils/parameter-mapper.js";
 import { exposedBuiltinToolName } from "../utils/normalize-id.js";
 import type { ToolDefinition } from "./index.js";
 
@@ -16,8 +18,7 @@ export class ToolRegistry {
   private readonly toolsBySource = new Map<string, ToolConfig[]>();
   /**
    * What each tool is registered with, in source order. Handed over by
-   * prepareConfig once it has built them: building them here would import the
-   * tool handlers, and the handlers import this module.
+   * prepareConfig after the configuration passes registration checks.
    */
   definitions: ToolDefinition[] = [];
   /**
@@ -38,7 +39,11 @@ export class ToolRegistry {
       (previous?.getEnabledToolConfigs(tool.source).find((held) => isDeepStrictEqual(held, tool)) as T | undefined) ??
       tool;
     // Reload validates the incoming configuration before any new source connects.
-    const sourceTypes = new Map(config.sources.map(({ id, type }) => [id, type]));
+    const sourceTypes = new Map(config.sources.map((source) => {
+      const type = resolveSourceType(source);
+      if (!type) throw new Error(`Source '${source.id}' is missing its database type`);
+      return [source.id, type];
+    }));
     const customToolNames = new Set<string>();
     for (const tool of config.tools ?? []) {
       if (!isBuiltinToolName(tool.name)) {
@@ -56,7 +61,7 @@ export class ToolRegistry {
 
     for (const [source, type] of sourceTypes) {
       if (!this.toolsBySource.has(source)) {
-        const defaults = defaultBuiltinTools(type).map((name) => keep({ name, source } as ToolConfig));
+        const defaults = defaultBuiltinTools(type).map((name) => keep({ name, source }));
         this.toolsBySource.set(source, defaults);
       }
     }
@@ -88,38 +93,6 @@ export class ToolRegistry {
     }
   }
 
-  private validateParameter(toolName: string, param: ParameterConfig): void {
-    if (!param.name?.trim()) {
-      throw new Error(`Tool '${toolName}' has parameter missing 'name' field`);
-    }
-    const label = `Tool '${toolName}', parameter '${param.name}'`;
-    if (!param.type) {
-      throw new Error(`${label} missing 'type' field`);
-    }
-    const validTypes = ["string", "integer", "float", "boolean", "array"];
-    if (!validTypes.includes(param.type)) {
-      throw new Error(`${label} has invalid type '${param.type}'. Valid types: ${validTypes.join(", ")}`);
-    }
-    if (!param.description?.trim()) {
-      throw new Error(`${label} missing 'description' field`);
-    }
-
-    const allowed = param.allowed_values;
-    if (!allowed) return;
-    if (!Array.isArray(allowed)) {
-      throw new Error(`${label}: allowed_values must be an array`);
-    }
-    if (allowed.length === 0) {
-      throw new Error(`${label}: allowed_values cannot be empty`);
-    }
-    // An array parameter's default is checked element by element, as its arguments are.
-    const defaults =
-      param.type === "array" && Array.isArray(param.default) ? param.default : [param.default];
-    if (param.default !== undefined && !defaults.every((value) => allowed.includes(value))) {
-      throw new Error(`${label}: default value '${param.default}' is not in allowed_values: ${allowed.join(", ")}`);
-    }
-  }
-
   private validateCustomTool(toolConfig: UnvalidatedToolConfig, sourceTypes: Map<string, SourceConfig["type"]>): void {
     if (!toolConfig.name?.trim()) {
       throw new Error("Tool definition missing required field: name");
@@ -142,11 +115,11 @@ export class ToolRegistry {
       );
     }
 
-    for (const builtinName of ALL_BUILTIN_TOOL_NAMES) {
+    for (const builtinName of builtinToolNames) {
       if (toolConfig.name.startsWith(`${builtinName}_`)) {
         throw new Error(
           `Tool name '${toolConfig.name}' conflicts with built-in tool naming pattern. ` +
-            `Custom tools cannot use names starting with: ${ALL_BUILTIN_TOOL_NAMES.join(", ")}`
+            `Custom tools cannot use names starting with: ${builtinToolNames.join(", ")}`
         );
       }
     }
@@ -159,34 +132,20 @@ export class ToolRegistry {
     }
 
     try {
-      validateParameters(toolConfig.statement, toolConfig.parameters, connectorType);
+      validatePlaceholders(toolConfig.statement, toolConfig.parameters, connectorType);
     } catch (error) {
-      throw new Error(
-        `Tool '${toolConfig.name}' validation failed: ${(error as Error).message}`
-      );
+      throw new Error(`Tool '${toolConfig.name}' validation failed: ${(error as Error).message}`);
     }
 
-    for (const param of toolConfig.parameters ?? []) {
-      this.validateParameter(toolConfig.name, param);
-    }
+    validateCustomParameters(toolConfig.name, toolConfig.parameters);
   }
 
-  getEnabledToolConfigs(sourceId: string): ToolConfig[] {
+  /** The tools that take a parameter from the principal making the call, source by source. */
+  getToolsNeedingPrincipal(): CustomToolConfig[] {
+    return [...this.toolsBySource.values()].flat().filter(needsPrincipal);
+  }
+
+  getEnabledToolConfigs(sourceId: string): readonly ToolConfig[] {
     return this.toolsBySource.get(sourceId) || [];
-  }
-
-  /**
-   * Get built-in tool configuration for a specific source
-   * Returns undefined if tool is not enabled or not a built-in
-   */
-  getBuiltinToolConfig<N extends BuiltinToolName>(
-    toolName: N,
-    sourceId: string
-  ): Extract<ToolConfig, { name: N }> | undefined {
-    if (!isBuiltinToolName(toolName)) {
-      return undefined;
-    }
-    const tools = this.getEnabledToolConfigs(sourceId);
-    return tools.find((t) => t.name === toolName) as Extract<ToolConfig, { name: N }> | undefined;
   }
 }

@@ -7,11 +7,8 @@
 
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { loadTomlConfig } from '../config/toml-loader.js';
-import { getLiveConfig, type Config } from '../config/live.js';
-import { prepareConfig } from '../config/prepare.js';
+import { parseTomlConfig } from '../config/toml-loader.js';
 import { ConnectorManager } from '../connectors/manager.js';
-import type { SourceConfig, TomlConfig } from '../types/config.js';
 import fs from 'fs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -34,43 +31,11 @@ export function fixtureTomlPath(fixtureName: string): string {
   return path.join(__dirname, 'toml', name);
 }
 
-/**
- * Load a TOML fixture and return its parsed configuration
- *
- * @param fixtureName - Name of the fixture file (without .toml extension)
- * @returns Object containing sources array and optional tools array
- * @throws Error if fixture file doesn't exist or is invalid
- *
- * @example
- * ```ts
- * const { sources, tools } = loadFixtureConfig('multi-sqlite');
- * // Returns: { sources: [...], tools: [...] }
- * ```
- */
-export function loadFixtureConfig(fixtureName: string): { sources: SourceConfig[]; tools?: any[] } {
+/** Resolve relative database paths against the fixture, as --config would. */
+export function loadFixtureConfig(fixtureName: string) {
   const fixturePath = fixtureTomlPath(fixtureName);
-
-  if (!fs.existsSync(fixturePath)) {
-    throw new Error(`Fixture file not found: ${fixturePath}`);
-  }
-
-  // Temporarily set --config flag to point to fixture
-  const originalArgv = process.argv;
-  try {
-    process.argv = ['node', 'test', '--config', fixturePath];
-    const config = loadTomlConfig();
-
-    if (!config || !config.sources) {
-      throw new Error(`Failed to load fixture: ${fixtureName}`);
-    }
-
-    return {
-      sources: config.sources,
-      tools: config.tools,
-    };
-  } finally {
-    process.argv = originalArgv;
-  }
+  const { sources, tools } = parseTomlConfig(fs.readFileSync(fixturePath, 'utf8'), fixturePath);
+  return { sources, tools };
 }
 
 /**
@@ -96,33 +61,8 @@ export function loadFixtureConfig(fixtureName: string): { sources: SourceConfig[
 export async function setupManagerWithFixture(fixtureName: string): Promise<ConnectorManager> {
   const { sources, tools } = loadFixtureConfig(fixtureName);
   const manager = new ConnectorManager();
-  await startConfig(manager, { sources, tools });
+  await manager.start({ sources, tools });
   return manager;
-}
-
-/**
- * Prepare a configuration and make it the live one, as startup does: its
- * sources that are not `lazy` are connected when this resolves.
- *
- * @returns The configuration that is now live
- */
-export async function startConfig(manager: ConnectorManager, config: TomlConfig): Promise<Config> {
-  const prepared = prepareConfig(config);
-  await manager.start(prepared);
-  return prepared;
-}
-
-/**
- * Reload to `config`, as an edit of the configuration file does: prepare it
- * against the live configuration, then publish it. Sources that are new or
- * changed connect in the background.
- *
- * @returns The configuration that is now live
- */
-export function reloadConfigTo(manager: ConnectorManager, config: TomlConfig): Config {
-  const prepared = prepareConfig(config, getLiveConfig());
-  manager.publishConfig(prepared);
-  return prepared;
 }
 
 /**
@@ -130,8 +70,12 @@ export function reloadConfigTo(manager: ConnectorManager, config: TomlConfig): C
  * of a source, found by the tool's configured name (`execute_sql`, not
  * `execute_sql_prod`).
  */
-export function liveToolHandler(sourceId: string, toolName: string): (args: any, extra: any) => Promise<any> {
-  const definition = getLiveConfig().tools.definitions.find(
+export function liveToolHandler(
+  manager: ConnectorManager,
+  sourceId: string,
+  toolName: string
+): (args: any, extra: any) => Promise<any> {
+  const definition = manager.config.tools.definitions.find(
     (candidate) => candidate.sourceId === sourceId && candidate.tool.name === toolName
   );
   if (!definition) {

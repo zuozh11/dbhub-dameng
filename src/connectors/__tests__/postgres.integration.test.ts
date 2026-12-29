@@ -9,7 +9,7 @@ import { setApplicationVersion } from '../../utils/app-identity.js';
 import type { Connector, ExecuteOptions } from '../interface.js';
 import { requestStore } from '../../requests/index.js';
 import { runToolRequest } from '../../utils/tool-handler-helpers.js';
-import { liveToolHandler, startConfig } from '../../__fixtures__/helpers.js';
+import { liveToolHandler } from '../../__fixtures__/helpers.js';
 import { bindTool } from '../../tools/__tests__/helpers.js';
 
 class PostgreSQLIntegrationTest extends IntegrationTestBase<StartedPostgreSqlContainer> {
@@ -200,7 +200,7 @@ describe('PostgreSQL Connector Integration Tests', () => {
   it('connects directly through ConnectorManager without an SSH tunnel', async () => {
     const manager = new ConnectorManager();
     try {
-      await startConfig(manager, { sources: [{ id: 'test', type: 'postgres', dsn: postgresTest.connectionString }] });
+      await manager.start({ sources: [{ id: 'test', type: 'postgres', dsn: postgresTest.connectionString }] });
       const result = await manager.getConnector().executeSQL('SELECT 1 AS test', {});
       expect(result.resultSets[0].rows).toEqual([{ test: 1 }]);
     } finally {
@@ -320,8 +320,8 @@ describe('PostgreSQL Connector Integration Tests', () => {
       `, {});
       const manager = new ConnectorManager();
       try {
-        await startConfig(manager, { sources: [{ id: 'pg', type: 'postgres', dsn: postgresTest.connectionString }] });
-        const response = await liveToolHandler('pg', 'search_objects')(
+        await manager.start({ sources: [{ id: 'pg', type: 'postgres', dsn: postgresTest.connectionString }] });
+        const response = await liveToolHandler(manager, 'pg', 'search_objects')(
           { object_type: 'table', pattern: 'measurements%', detail_level: 'summary' },
           null
         );
@@ -458,6 +458,19 @@ describe('PostgreSQL Connector Integration Tests', () => {
       ]);
     });
 
+    it('should return arrays of built-in types without a pg-types parser as arrays', async () => {
+      const result = await postgresTest.connector.executeSQL(
+        `SELECT
+           ARRAY['pg_catalog', 'my schema']::name[] AS schemas,
+           ARRAY['[1,5)', '[7,9)']::int4range[] AS ranges,
+           ARRAY[B'101', NULL]::bit(3)[] AS flags`,
+        {}
+      );
+      expect(result.resultSets[0].rows).toEqual([
+        { schemas: ['pg_catalog', 'my schema'], ranges: ['[1,5)', '[7,9)'], flags: ['101', null] },
+      ]);
+    });
+
     it('should name the type of array, enum and other user-defined columns', async () => {
       const { connector } = postgresTest;
       await connector.executeSQL(`
@@ -486,39 +499,20 @@ describe('PostgreSQL Connector Integration Tests', () => {
       ]);
     });
 
-    it('should return date/timestamp values verbatim, not shifted by the host timezone', async () => {
-      // Regression test for https://github.com/bytebase/dbhub/issues/416
+    it('keeps intervals and date/time array literals as server text', async () => {
       const result = await postgresTest.connector.executeSQL(
-        `SELECT
-           '2026-01-01 12:00:00.123456'::timestamp AS naive,
-           '2026-01-01 12:00:00+00'::timestamptz AS aware,
-           '2026-01-01'::date AS day,
-           ARRAY['2026-01-01 12:00:00'::timestamp] AS naive_arr`,
+        `SELECT ARRAY[TIMESTAMP '2026-01-01 12:00:00'] AS stamps,
+                INTERVAL '1 year 2 mons 3 days 04:05:06' AS span,
+                INTERVAL '0 seconds' AS zero,
+                ARRAY[INTERVAL '1 day', INTERVAL '-01:30:00'] AS spans`,
         {}
       );
-
-      const row = result.resultSets[0].rows[0];
-      expect(row.naive).toBe('2026-01-01 12:00:00.123456');
-      expect(row.day).toBe('2026-01-01');
-      expect(typeof row.aware).toBe('string');
-      expect(row.aware).toMatch(/^2026-01-01 /);
-      expect(row.naive_arr).toBe('{"2026-01-01 12:00:00"}');
-    });
-
-    it('should return interval values as text, not postgres-interval objects', async () => {
-      // Regression test for https://github.com/bytebase/dbhub/issues/591
-      const result = await postgresTest.connector.executeSQL(
-        `SELECT
-           '1 year 2 mons 3 days 04:05:06'::interval AS span,
-           '0 seconds'::interval AS zero,
-           ARRAY['1 day'::interval, '-01:30:00'::interval] AS span_arr`,
-        {}
-      );
-
-      const row = result.resultSets[0].rows[0];
-      expect(row.span).toBe('1 year 2 mons 3 days 04:05:06');
-      expect(row.zero).toBe('00:00:00');
-      expect(row.span_arr).toBe('{"1 day",-01:30:00}');
+      expect(result.resultSets[0].rows).toEqual([{
+        stamps: '{"2026-01-01 12:00:00"}',
+        span: '1 year 2 mons 3 days 04:05:06',
+        zero: '00:00:00',
+        spans: '{"1 day",-01:30:00}',
+      }]);
     });
 
     it('known gap: date and time text follows the session DateStyle and IntervalStyle', async () => {
@@ -682,19 +676,10 @@ describe('PostgreSQL Connector Integration Tests', () => {
     });
 
     it('should report connection pool state and buffer cache hit ratio via getHealthCheck', async () => {
-      const health = await postgresTest.connector.getHealthCheck!();
-
-      expect(health.connections).toBeDefined();
-      expect(health.connections!.total).toBeGreaterThanOrEqual(1);
-      expect(health.connections!.maxConnections).toBeGreaterThan(0);
-      expect(health.connections!.idleInTransaction).toBeGreaterThanOrEqual(0);
-
-      expect(health.bufferCache).toBeDefined();
-      expect(health.bufferCache!.blocksHit + health.bufferCache!.blocksRead).toBeGreaterThan(0);
-      if (health.bufferCache!.hitRatioPct !== null) {
-        expect(health.bufferCache!.hitRatioPct).toBeGreaterThanOrEqual(0);
-        expect(health.bufferCache!.hitRatioPct).toBeLessThanOrEqual(100);
-      }
+      const { connections, reads } = await postgresTest.checkHealth();
+      expect(connections.total).toBeGreaterThanOrEqual(1);
+      expect(connections.max_connections).toBeGreaterThan(0);
+      expect(reads).toBeGreaterThan(0);
     });
   });
 

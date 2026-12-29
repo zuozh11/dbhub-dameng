@@ -1,192 +1,62 @@
-/**
- * Custom Tool Handler
- * Creates MCP tool handlers for custom SQL-based tools defined in TOML config
- */
-
 import { z } from "zod";
-import type { CustomToolConfig, ParameterConfig } from "../types/config.js";
-import { mapArgumentsToArray, toDriverValues } from "../utils/parameter-mapper.js";
+import { resolveBoundParameter } from "../access/grants.js";
+import { isBoundParameter, type CustomToolConfig } from "../types/config.js";
+import { getPrincipalId } from "../utils/client-identifier.js";
+import { toDriverValues } from "../utils/parameter-mapper.js";
 import {
-  createReadonlyViolationMessage,
+  checkedSqlOptions,
   requireSqlDialect,
   runToolRequest,
   ToolError,
   toStatementsPayload,
   type ToolBinding,
 } from "../utils/tool-handler-helpers.js";
-import { policyFromReadonly, isReadOnlyPolicy, sqlVerdict } from "../utils/sql-access-policy.js";
+import { buildCustomToolInputSchema, isRequiredParameter } from "./custom-tool-parameters.js";
 
-/**
- * Build a Zod schema from parameter definitions
- * Returns a plain object with Zod schemas (MCP SDK format)
- * @param parameters Parameter configurations from TOML
- * @returns Plain object with Zod type definitions
- */
-export function buildZodSchemaFromParameters(
-  parameters: ParameterConfig[] | undefined
-): Record<string, z.ZodTypeAny> {
-  if (!parameters || parameters.length === 0) {
-    return {};
-  }
+export function createCustomTool(binding: ToolBinding<CustomToolConfig>) {
+  const { tool, manager, name } = binding;
+  const { statement: sql, parameters = [] } = tool;
+  const inputSchema = buildCustomToolInputSchema(parameters);
 
-  const schemaShape: Record<string, z.ZodTypeAny> = {};
-
-  for (const param of parameters) {
-    let fieldSchema: z.ZodTypeAny;
-
-    // Build base schema based on type
-    switch (param.type) {
-      case "string":
-        fieldSchema = z.string().describe(param.description);
-        break;
-      case "integer":
-        fieldSchema = z.number().int().describe(param.description);
-        break;
-      case "float":
-        fieldSchema = z.number().describe(param.description);
-        break;
-      case "boolean":
-        fieldSchema = z.boolean().describe(param.description);
-        break;
-      case "array": {
-        // List string values in the published schema, as for a string parameter.
-        const allowed = param.allowed_values;
-        const item =
-          allowed?.length && allowed.every((value) => typeof value === "string")
-            ? z.enum(allowed as [string, ...string[]])
-            : z.unknown();
-        fieldSchema = z.array(item).describe(param.description);
-        break;
-      }
-      default:
-        throw new Error(`Unsupported parameter type: ${param.type}`);
+  function handler(args: unknown, extra: unknown) {
+    let values: unknown[] = [];
+    function describeError(error: unknown) {
+      const shown = values.map((value, i) => isBoundParameter(parameters[i]) ? "<bound>" : value);
+      const message = error instanceof z.ZodError
+        ? `Parameter validation failed: ${error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`
+        : `${(error as Error).message}\n\nSQL: ${sql}\nParameters: ${JSON.stringify(shown)}`;
+      return { message, code: "EXECUTION_ERROR", tracked: message };
     }
 
-    // Add enum constraint if allowed_values is specified
-    if (param.allowed_values && param.allowed_values.length > 0) {
-      if (param.type === "string") {
-        fieldSchema = z.enum(param.allowed_values as [string, ...string[]]).describe(param.description);
-      } else {
-        // For non-string types, use refine to validate against allowed values.
-        // For an array, the allowed values are those of its elements.
-        fieldSchema = fieldSchema.refine(
-          (val) =>
-            (Array.isArray(val) ? val : [val]).every((item) =>
-              param.allowed_values!.includes(item)
-            ),
-          {
-            message: `Value must be one of: ${param.allowed_values.join(", ")}`,
-          }
-        );
-      }
-    }
-
-    // Make field optional if it has a default value or is explicitly marked as not required
-    if (param.default !== undefined || param.required === false) {
-      fieldSchema = fieldSchema.optional();
-    }
-
-    schemaShape[param.name] = fieldSchema;
-  }
-
-  return schemaShape;
-}
-
-/**
- * Wrapped input schema per tool config, cached by config object identity.
- * createServer() runs per HTTP request, and both registration and the handler
- * need the same schema — the cache means each ToolConfig's schema is built
- * once (a reload gives an edited tool a new config object, so stale entries
- * just get garbage collected).
- */
-const customToolInputSchemas = new WeakMap<CustomToolConfig, z.ZodObject<Record<string, z.ZodTypeAny>>>();
-
-export function getCustomToolInputSchema(toolConfig: CustomToolConfig): z.ZodObject<Record<string, z.ZodTypeAny>> {
-  let schema = customToolInputSchemas.get(toolConfig);
-  if (!schema) {
-    schema = z.object(buildZodSchemaFromParameters(toolConfig.parameters));
-    customToolInputSchemas.set(toolConfig, schema);
-  }
-  return schema;
-}
-
-/**
- * Create a custom tool handler for a user-defined SQL tool
- * @param binding The tool, as configured in TOML, and the source it runs on
- * @returns Handler function compatible with MCP server.registerTool
- */
-export function createCustomToolHandler(binding: ToolBinding<CustomToolConfig>) {
-  const toolConfig = binding.tool;
-  // Same schema object the tool was registered with (cached per config)
-  const zodSchema = getCustomToolInputSchema(toolConfig);
-
-  return async (args: any, extra: any) => {
-    let paramValues: unknown[] = [];
-
-    return runToolRequest(
-      {
-        binding,
-        sql: toolConfig.statement,
-        extra,
-        describeError: (error) => {
-          // Provide helpful error messages for common issues
-          const message =
-            error instanceof z.ZodError
-              ? `Parameter validation failed: ${error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`
-              : // Add SQL context to execution errors for debugging
-                `${(error as Error).message}\n\nSQL: ${toolConfig.statement}\nParameters: ${JSON.stringify(paramValues)}`;
-          return { message, code: "EXECUTION_ERROR", tracked: message };
-        },
-      },
-      async (connect, _effectiveSourceId, attribution) => {
-        // 1. Validate arguments against Zod schema, before any connection is opened
-        const validatedArgs = zodSchema.parse(args);
-
-        // 2. Connect to the tool's source (handles lazy connections)
-        const connector = await connect();
-        const dialect = requireSqlDialect(connector);
-
-        // 3. Build execute options from the tool's access policy (compiled
-        // from the per-tool readonly config); the engine-level read-only
-        // backstop derives from the same policy as the gate below.
-        const policy = policyFromReadonly(toolConfig.readonly);
-        const executeOptions = {
-          readonly: isReadOnlyPolicy(policy),
-          maxRows: toolConfig.max_rows,
-          ...attribution,
-        };
-
-        // 4. Gate the statement through the policy
-        if (sqlVerdict(policy, toolConfig.statement, dialect) === "deny") {
+    return runToolRequest({ binding, sql, extra, describeError }, async (connect, sourceId, attribution) => {
+      // Validate before opening a lazy connection, then use the grants in effect after connecting.
+      const input = inputSchema.parse(args);
+      const connector = await connect();
+      const dialect = requireSqlDialect(connector);
+      const options = checkedSqlOptions(tool, sql, dialect, attribution);
+      const access = manager.configIfLive?.access;
+      const principal = getPrincipalId(extra);
+      values = parameters.map((param) => {
+        if (!isBoundParameter(param)) {
+          if (input[param.name] !== undefined) return input[param.name];
+          // A repeated name can have a different default at each position.
+          if (!isRequiredParameter(param)) return param.default ?? null;
+          throw new Error(`Required parameter '${param.name}' is missing and has no default value.`);
+        }
+        const value = resolveBoundParameter(access, principal, param);
+        if (value === undefined) {
           throw new ToolError(
-            createReadonlyViolationMessage(
-              toolConfig.name,
-              toolConfig.source,
-              dialect,
-              toolConfig.statement
-            ),
-            "READONLY_VIOLATION"
+            `Tool '${name}' takes parameter '${param.name}' from a named HTTP principal, and this call has no value for it.`,
+            "PRINCIPAL_REQUIRED"
           );
         }
+        return value;
+      });
 
-        // 5. Map parameters to array format for SQL execution
-        paramValues = mapArgumentsToArray(toolConfig.parameters, validatedArgs);
+      const { resultSets } = await connector.executeSQL(sql, options, toDriverValues(parameters, values, dialect));
+      return { statements: toStatementsPayload(resultSets), source_id: sourceId };
+    });
+  }
 
-        // 6. Execute SQL with parameters
-        const result = await connector.executeSQL(
-          toolConfig.statement,
-          executeOptions,
-          toDriverValues(toolConfig.parameters, paramValues, dialect)
-        );
-
-        // 7. A custom tool's statement is usually one SQL statement, but
-        // isn't restricted to be - surface every statement's result rather
-        // than assuming exactly one.
-        return {
-          statements: toStatementsPayload(result.resultSets),
-          source_id: toolConfig.source,
-        };
-      }
-    );
-  };
+  return { inputSchema, handler };
 }

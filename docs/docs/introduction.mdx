@@ -44,6 +44,21 @@ Configure [SSH tunnels](/docs/config/toml#ssh-tunnel-options), [TLS](/docs/confi
 For read-only access, use a database account with only the required read privileges. DBHub's guardrails cannot replace database permissions.
 </Note>
 
+## DBHub or Bytebase?
+
+DBHub and [Bytebase](https://www.bytebase.com/?utm_source=dbhub.ai&utm_medium=referral&utm_campaign=introduction) are separate products from the same team. DBHub connects agents to databases. Bytebase governs database changes and access, with one set of approvals, access rules and audit history for agents and people.
+
+| You want to | Use |
+| --- | --- |
+| Let an agent explore a schema and run queries | DBHub |
+| Give a report or bot only the queries it needs | DBHub |
+| Share one server, with different tools for each caller | DBHub |
+| Have agents propose database changes and people approve them | Bytebase |
+| Let agents and people request temporary access to production | Bytebase |
+| Show an auditor what agents and people ran, and who approved it | Bytebase |
+
+DBHub keeps its rules in one file, which one person or team can manage. Choose Bytebase when agents and people work on production together and their changes and access need governance: a request, an approval and a record.
+
 <CardGroup cols={2}>
   <Card title="Installation" icon="download" href="/docs/installation">
     Choose an installation method and configure your MCP client

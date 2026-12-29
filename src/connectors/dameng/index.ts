@@ -14,22 +14,17 @@ import {
 import { SafeURL, bracketIPv6 } from "../../utils/safe-url.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { splitSQLStatements, LEADING_SQL_NOISE } from "../../utils/sql-parser.js";
-import { SQLRowLimiter } from "../../utils/sql-row-limiter.js";
+import { flagTruncation } from "../../utils/sql-row-limiter.js";
 
 import { DamengCatalog } from "./catalog.js";
-import { computeHitRatioPct } from "../health-check-utils.js";
-import { isReadOnlySQL } from "../../utils/allowed-keywords.js";
-import { policyFromReadonly, sqlVerdict } from "../../utils/sql-access-policy.js";
+import { cacheFromReads, connectionMetrics } from "../health-check-utils.js";
+import { isSqlAllowed } from "../../utils/sql-access-policy.js";
 
 type CatalogRow = Record<string, any>;
 
 class DamengDSNParser implements DSNParser {
   isValidDSN(dsn: string): boolean {
     return dsn.startsWith("dameng://");
-  }
-
-  getSampleDSN(): string {
-    return "dameng://user:password@localhost:5236/APP";
   }
 
   async parse(dsn: string, config?: ConnectorConfig): Promise<dmdb.PoolAttributes> {
@@ -155,22 +150,17 @@ export class DamengConnector extends DamengCatalog implements Connector {
                 SUM(CASE WHEN STATE = 'IDLE' AND TRX_ID <> 0 THEN 1 ELSE 0 END) AS IDLE_IN_TRANSACTION
          FROM V$SESSIONS WHERE SESS_ID <> SESSID`
       );
-      result.connections = {
-        total: Number(row.TOTAL),
-        active: Number(row.ACTIVE ?? 0),
-        idle: Number(row.IDLE ?? 0),
-        idleInTransaction: Number(row.IDLE_IN_TRANSACTION ?? 0),
-        maxConnections: null,
-        longestIdleInTransactionSeconds: null,
-        longestActiveQuerySeconds: null,
-      };
+      result.connections = connectionMetrics({
+        total: row.TOTAL, active: row.ACTIVE, idle: row.IDLE,
+        idle_in_transaction: row.IDLE_IN_TRANSACTION,
+      }, null);
       notes.push("Dameng session-duration metrics are unavailable; durations are null.");
       try {
         const [limit] = await this.query<CatalogRow>(
           "SELECT PARA_VALUE FROM V$DM_INI WHERE PARA_NAME = 'MAX_SESSIONS'"
         );
         const ceiling = Number(limit?.PARA_VALUE);
-        result.connections.maxConnections = ceiling > 0 ? ceiling : null;
+        result.connections.max_connections = ceiling > 0 ? ceiling : null;
       } catch {
         notes.push("Connection limit unavailable: cannot read V$DM_INI.");
       }
@@ -184,11 +174,7 @@ export class DamengConnector extends DamengCatalog implements Connector {
       // DM counts cache hits in N_LOGIC_READS, unlike Oracle's total logical reads.
       const hits = Number(row.HITS ?? 0),
         misses = Number(row.MISSES ?? 0);
-      result.bufferCache = {
-        hitRatioPct: computeHitRatioPct(hits + misses, misses),
-        blocksHit: hits,
-        blocksRead: misses,
-      };
+      result.buffer_cache = cacheFromReads(hits + misses, misses);
     } catch {
       notes.push("Buffer cache metrics unavailable: cannot read V$BUFFERPOOL.");
     }
@@ -198,7 +184,7 @@ export class DamengConnector extends DamengCatalog implements Connector {
 
   async executeSQL(sql: string, options: ExecuteOptions, parameters?: any[]): Promise<SQLResult> {
     const statements = splitSQLStatements(sql, "dameng");
-    if (options.readonly && sqlVerdict(policyFromReadonly(true), sql, "dameng") !== "allow") {
+    if (!isSqlAllowed(sql, "dameng", options.readonly)) {
       throw new Error("Read-only mode: statement is not allowed");
     }
     if (parameters?.length && statements.length !== 1) {
@@ -220,7 +206,7 @@ export class DamengConnector extends DamengCatalog implements Connector {
           if (
             statements.length !== 1 ||
             !/^(?:select|with)\b/i.test(inner.replace(LEADING_SQL_NOISE, "")) ||
-            !isReadOnlySQL(inner, "dameng")
+            !isSqlAllowed(inner, "dameng", true)
           ) {
             throw new Error("EXPLAIN requires a single read statement (SELECT or WITH)");
           }
@@ -243,7 +229,7 @@ export class DamengConnector extends DamengCatalog implements Connector {
           rows,
           rowCount: result.rowsAffected ?? rows.length,
         };
-        SQLRowLimiter.flagTruncation(resultSet, options.maxRows, !!options.maxRows);
+        flagTruncation(resultSet, options.maxRows, !!options.maxRows);
         resultSets.push(resultSet);
       }
       return { resultSets };

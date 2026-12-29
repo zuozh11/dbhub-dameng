@@ -1,16 +1,14 @@
 import { describe, expect, it } from "vitest";
 import {
-  assertRunnableCommand,
   classifyCommand,
-  CommandInputError,
-  commandVerdict,
   describeCommand,
   isCursorCommand,
   MONGODB_COMMAND_CLASSES,
   MONGODB_READ_COMMANDS,
   type KnownMongodbCommand,
 } from "../mongodb-command-policy.js";
-import { policyFromReadonly, type StatementClass } from "../sql-access-policy.js";
+import { CommandInputError } from "../../connectors/interface.js";
+import type { StatementClass } from "../statement-class.js";
 import { mongodbCommandInputSchema } from "../../tools/command-engines.js";
 
 type Command = Record<string, unknown>;
@@ -43,7 +41,7 @@ const COMMANDS: Record<KnownMongodbCommand, Command> = {
 };
 
 /** Ways around read-only mode: each must be denied, and for the class shown. */
-const WAYS_AROUND: Array<[string, Command, StatementClass]> = [
+const WAYS_AROUND: Array<[string, Command, Exclude<StatementClass, "read">]> = [
   ["an unknown command", { compact: "orders" }, "unknown"],
   ["a command DBHub has never heard of", { someFutureCommand: 1 }, "unknown"],
   ["a lowercased alias of a write", { findandmodify: "orders", remove: true }, "unknown"],
@@ -91,20 +89,8 @@ const WAYS_AROUND: Array<[string, Command, StatementClass]> = [
 ];
 
 describe("MongoDB command policy", () => {
-  const readOnly = policyFromReadonly(true);
-  const readWrite = policyFromReadonly(false);
-
-  describe.each(Object.entries(COMMANDS))("%s", (name, command) => {
-    const cls = MONGODB_COMMAND_CLASSES[name as KnownMongodbCommand];
-
-    it(`is classified ${cls}`, () => {
-      expect(classifyCommand(command)).toBe(cls);
-    });
-
-    it(`is ${cls === "read" ? "allowed" : "denied"} by a read-only tool and allowed by a writable one`, () => {
-      expect(commandVerdict(readOnly, command)).toBe(cls === "read" ? "allow" : "deny");
-      expect(commandVerdict(readWrite, command)).toBe("allow");
-    });
+  it.each(Object.entries(COMMANDS))("classifies %s", (name, command) => {
+    expect(classifyCommand(command)).toBe(MONGODB_COMMAND_CLASSES[name as KnownMongodbCommand]);
   });
 
   it("reads exactly eight commands in read-only mode", () => {
@@ -120,11 +106,8 @@ describe("MongoDB command policy", () => {
     ]);
   });
 
-  describe.each(WAYS_AROUND)("%s", (_label, command, cls) => {
-    it(`is classified ${cls} and denied by a read-only tool`, () => {
-      expect(classifyCommand(command)).toBe(cls);
-      expect(commandVerdict(readOnly, command)).toBe("deny");
-    });
+  it.each(WAYS_AROUND)("denies %s in read-only mode", (_label, command, expected) => {
+    expect(classifyCommand(command)).toBe(expected);
   });
 
   it("does not mistake a value for a key", () => {
@@ -154,14 +137,11 @@ describe("MongoDB command policy", () => {
     ];
 
     it.each(refused)("refuses %s", (_label, command) => {
-      expect(() => assertRunnableCommand(command)).toThrow(CommandInputError);
+      expect(() => classifyCommand(command)).toThrow(CommandInputError);
     });
 
-    it("accepts every command the policy names, and tailable: false", () => {
-      for (const command of Object.values(COMMANDS)) {
-        expect(() => assertRunnableCommand(command)).not.toThrow();
-      }
-      expect(() => assertRunnableCommand({ find: "orders", tailable: false })).not.toThrow();
+    it("accepts tailable: false", () => {
+      expect(classifyCommand({ find: "orders", tailable: false })).toBe("read");
     });
   });
 

@@ -4,9 +4,8 @@ import { Decimal128, Long, MongoClient, ObjectId } from "mongodb";
 import { ConnectorManager } from "../manager.js";
 import { MongoDBConnector } from "../mongodb/index.js";
 import type { SourceConfig, ToolConfig } from "../../types/config.js";
-import { prepareConfig } from "../../config/prepare.js";
-import { liveToolHandler, startConfig } from "../../__fixtures__/helpers.js";
-import { getToolsForSource } from "../../utils/tool-metadata.js";
+import { liveToolHandler } from "../../__fixtures__/helpers.js";
+import { getToolsForSource } from "../../api/tools.js";
 import { requestStore } from "../../requests/index.js";
 import { MONGODB_COMMAND_CLASSES } from "../../utils/mongodb-command-policy.js";
 import { describeConnectStall } from "./shared/connect-stall.js";
@@ -44,10 +43,10 @@ describe("MongoDB connector", () => {
 
   const parse = (response: any) => JSON.parse(response.content[0].text);
   const run = async (sourceId: string, command: Record<string, unknown>, database?: string) =>
-    parse(await liveToolHandler(sourceId, "execute_command")({ command, ...(database ? { database } : {}) }, null));
+    parse(await liveToolHandler(manager, sourceId, "execute_command")({ command, ...(database ? { database } : {}) }, null));
   const search = async (sourceId: string, args: Record<string, unknown>) =>
     parse(
-      await liveToolHandler(sourceId, "search_objects")(
+      await liveToolHandler(manager, sourceId, "search_objects")(
         { pattern: "%", detail_level: "names", limit: 100, ...args },
         null
       )
@@ -89,7 +88,7 @@ describe("MongoDB connector", () => {
     await shop.createCollection("open_orders", { viewOn: "orders", pipeline: [{ $match: { status: "open" } }] });
 
     manager = new ConnectorManager();
-    await startConfig(manager, { sources: sources(), tools });
+    await manager.start({ sources: sources(), tools });
   }, 180_000);
 
   afterAll(async () => {
@@ -103,16 +102,8 @@ describe("MongoDB connector", () => {
   });
 
   describe("tool list", () => {
-    it("gives a MongoDB source execute_command and search_objects by default", () => {
-      const defaults = prepareConfig({ sources: sources(), tools: tools.filter((tool) => tool.source !== "rw") });
-      expect(getToolsForSource("rw", defaults).map((tool) => tool.name)).toEqual([
-        "execute_command_rw",
-        "search_objects_rw",
-      ]);
-    });
-
     it("describes the command shapes and the read-only and max_rows settings", () => {
-      const [rw] = getToolsForSource("rw");
+      const [rw] = getToolsForSource("rw", manager.config);
       expect(rw.description).toContain('"updates": [{"q"');
       expect(rw.description).toContain("limited to 3 documents");
       expect(rw.max_rows).toBe(3);
@@ -120,7 +111,7 @@ describe("MongoDB connector", () => {
         expect.objectContaining({ name: "command", type: "object", required: true }),
         expect.objectContaining({ name: "database", type: "string", required: false }),
       ]);
-      const [ro] = getToolsForSource("ro");
+      const [ro] = getToolsForSource("ro", manager.config);
       expect(ro.description).toContain("[READ-ONLY MODE]");
       expect(ro.readonly).toBe(true);
     });
@@ -367,16 +358,14 @@ describe("MongoDB connector", () => {
       await seed.db("shop").collection("batch").drop();
     });
 
-    it("stores a date at the end of the Date range and refuses one past it", async () => {
-      const past = await run("rw", { insert: "dates", documents: [{ at: { $date: { $numberLong: "8640000000000001" } } }] });
-      expect(past).toMatchObject({ success: false, code: "INVALID_INPUT" });
-      expect(past.error).toContain("documents[0].at");
-      // Nothing was written: the invalid date would have been stored as the epoch
-      expect(await seed.db("shop").collection("dates").countDocuments()).toBe(0);
-
+    it("round-trips leap day and the last representable date", async () => {
       const end = { _id: "end", at: { $date: { $numberLong: "8640000000000000" } } };
-      expect((await run("rw", { insert: "dates", documents: [end] })).success).toBe(true);
-      expect((await run("rw", { find: "dates", filter: { _id: "end" } })).data.rows).toEqual([end]);
+      const leap = { _id: "leap", at: { $date: "2024-02-29" } };
+      expect((await run("rw", { insert: "dates", documents: [end, leap] })).success).toBe(true);
+      expect((await run("rw", { find: "dates", sort: { _id: 1 } })).data.rows).toEqual([
+        end,
+        { _id: "leap", at: { $date: "2024-02-29T00:00:00Z" } },
+      ]);
       await seed.db("shop").collection("dates").drop();
     });
 
@@ -391,28 +380,15 @@ describe("MongoDB connector", () => {
     });
 
     it.each([
-      ["February 29 in a common year", "2025-02-29"],
-      ["April 31", "2025-04-31T12:00:00Z"],
-    ])("refuses %s, which would be stored as the day after", async (_label, date) => {
-      const result = await run("rw", { insert: "dates", documents: [{ at: { $date: date } }] });
-      expect(result).toMatchObject({ success: false, code: "INVALID_INPUT" });
-      expect(await seed.db("shop").collection("dates").countDocuments()).toBe(0);
-    });
-
-    it("stores leap day in a leap year", async () => {
-      await run("rw", { insert: "dates", documents: [{ _id: "leap", at: { $date: "2024-02-29" } }] });
-      expect((await run("rw", { find: "dates", filter: { _id: "leap" } })).data.rows).toEqual([
-        { _id: "leap", at: { $date: "2024-02-29T00:00:00Z" } },
-      ]);
-      await seed.db("shop").collection("dates").drop();
-    });
-
-    it.each([
+      ["a date past the Date range", { $date: { $numberLong: "8640000000000001" } }],
+      ["February 29 in a common year", { $date: "2025-02-29" }],
+      ["April 31", { $date: "2025-04-31T12:00:00Z" }],
       ["base64 that is not base64", { $binary: { base64: "!", subType: "00" } }],
       ["a double in hexadecimal", { $numberDouble: "0x1a" }],
     ])("refuses %s, which the decoder would change silently", async (_label, value) => {
       const result = await run("rw", { insert: "dates", documents: [{ value }] });
       expect(result).toMatchObject({ success: false, code: "INVALID_INPUT" });
+      expect(result.error).toContain("documents[0].value");
       expect(await seed.db("shop").collection("dates").countDocuments()).toBe(0);
     });
 
@@ -781,15 +757,15 @@ describe("MongoDB connector", () => {
   });
 
   describe("health_check", () => {
-    const health = async () => parse(await liveToolHandler("ro", "health_check")({}, null));
+    const health = async () => parse(await liveToolHandler(manager, "ro", "health_check")({}, null));
 
     it("is listed for the source that enables it", () => {
-      expect(getToolsForSource("ro").map((tool) => tool.name)).toEqual([
+      expect(getToolsForSource("ro", manager.config).map((tool) => tool.name)).toEqual([
         "execute_command_ro",
         "search_objects_ro",
         "health_check_ro",
       ]);
-      expect(getToolsForSource("rw").map((tool) => tool.name)).not.toContain("health_check_rw");
+      expect(getToolsForSource("rw", manager.config).map((tool) => tool.name)).not.toContain("health_check_rw");
     });
 
     it("reports connections and the WiredTiger cache from serverStatus", async () => {
