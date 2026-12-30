@@ -16,6 +16,7 @@ const examples: Record<SqlConnectorType, string[]> = {
   mariadb: ["?", "?", "?"],
   sqlserver: ["@p1", "@p2", "@p3"],
   sqlite: ["?", "?", "?"],
+  dameng: ["?", "?", "?"],
   oracle: [":1", ":2", ":3"],
   clickhouse: ["{p1:String}", "{p2:UInt32}"],
   duckdb: ["?", "?", "?"],
