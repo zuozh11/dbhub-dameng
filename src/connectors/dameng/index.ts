@@ -3,14 +3,13 @@ import dmdb from "dmdb";
 import {
   Connector,
   ConnectorConfig,
-  ConnectorRegistry,
-  ConnectorType,
-  DSNParser,
   ExecuteOptions,
   SQLResult,
   SQLResultSet,
   HealthCheckResult,
 } from "../interface.js";
+import { assertDSNScheme } from "../../utils/dsn-obfuscate.js";
+import { DATABASES } from "../databases.js";
 import { SafeURL, bracketIPv6 } from "../../utils/safe-url.js";
 import { closeQuietly } from "../../utils/resource-cleanup.js";
 import { splitSQLStatements, LEADING_SQL_NOISE } from "../../utils/sql-parser.js";
@@ -22,50 +21,35 @@ import { isSqlAllowed } from "../../utils/sql-access-policy.js";
 
 type CatalogRow = Record<string, any>;
 
-class DamengDSNParser implements DSNParser {
-  isValidDSN(dsn: string): boolean {
-    return dsn.startsWith("dameng://");
+function parseDamengDsn(dsn: string, config?: ConnectorConfig): dmdb.PoolAttributes {
+  assertDSNScheme(dsn, "dameng");
+  const url = new SafeURL(dsn);
+  if (!url.hostname || !url.username) throw new Error("Dameng DSN requires host and user");
+  const params = new URLSearchParams(url.searchParams);
+  if (url.pathname.length > 1) params.set("schema", url.database);
+  if (config?.connectionTimeoutSeconds !== undefined) {
+    params.set("connectTimeout", String(config.connectionTimeoutSeconds * 1000));
   }
-
-  async parse(dsn: string, config?: ConnectorConfig): Promise<dmdb.PoolAttributes> {
-    if (!this.isValidDSN(dsn)) throw new Error("Expected a dameng:// DSN");
-    const url = new SafeURL(dsn);
-    if (!url.hostname || !url.username) throw new Error("Dameng DSN requires host and user");
-    const params = new URLSearchParams();
-    url.forEachSearchParam((value, key) => params.set(key, value));
-    if (url.pathname.length > 1) params.set("schema", url.database);
-    if (config?.connectionTimeoutSeconds !== undefined) {
-      params.set("connectTimeout", String(config.connectionTimeoutSeconds * 1000));
-    }
-    if (config?.queryTimeoutSeconds !== undefined) {
-      params.set("sessionTimeout", String(config.queryTimeoutSeconds));
-    }
-    return {
-      poolMax: config?.poolMaxConnections ?? 4,
-      connectString:
-        `dm://${encodeURIComponent(url.username)}:${encodeURIComponent(url.password)}` +
-        `@${bracketIPv6(url.hostname)}:${url.port || 5236}?${params}`,
-    };
+  if (config?.queryTimeoutSeconds !== undefined) {
+    params.set("sessionTimeout", String(config.queryTimeoutSeconds));
   }
+  return {
+    poolMax: config?.poolMaxConnections ?? 4,
+    connectString:
+      `dm://${encodeURIComponent(url.username)}:${encodeURIComponent(url.password)}` +
+      `@${bracketIPv6(url.hostname)}:${url.port || DATABASES.dameng.port}?${params}`,
+  };
 }
 
 export class DamengConnector extends DamengCatalog implements Connector {
-  id: ConnectorType = "dameng";
-  name = "Dameng";
-  dsnParser = new DamengDSNParser();
-  private sourceId = "default";
+  readonly id = "dameng";
   private pool: dmdb.Pool | null = null;
   private defaultSchema: string | null = null;
 
-  getId(): string {
-    return this.sourceId;
-  }
-  clone(): Connector {
-    return new DamengConnector();
-  }
+  constructor(readonly sourceId = "default") { super(); }
 
   async connect(dsn: string, initScript?: string, config?: ConnectorConfig): Promise<void> {
-    const attributes = await this.dsnParser.parse(dsn, config);
+    const attributes = parseDamengDsn(dsn, config);
     // Each connector owns its pool; no global/default pool alias is shared.
     this.pool = await dmdb.createPool({ ...attributes, poolAlias: randomUUID() });
     try {
@@ -236,5 +220,3 @@ export class DamengConnector extends DamengCatalog implements Connector {
     });
   }
 }
-
-ConnectorRegistry.register(new DamengConnector());

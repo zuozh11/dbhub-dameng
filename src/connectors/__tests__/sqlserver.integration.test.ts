@@ -30,7 +30,7 @@ class SQLServerIntegrationTest extends IntegrationTestBase<SQLServerTestContaine
       supportsComments: true,
       beginTransaction: 'BEGIN TRANSACTION',
       // TDS is binary, and encrypted once the login starts: cut after the first packet.
-      connectStall: { type: 'sqlserver', stallAt: [1] },
+      connectStall: { stallAt: [1] },
       valueFormat: {
         expressions: {
           date: "CAST('2024-03-01' AS DATE)",
@@ -504,10 +504,21 @@ describe('SQL Server Connector Integration Tests', () => {
 
       expect(await connector.getTables('销售')).toEqual(['客户']);
       expect(await connector.getViews('销售')).toEqual(['视图']);
+      expect(await connector.getColumnNames!('销售', ['客户', '视图'])).toEqual(
+        new Map([['客户', ['id', '名称']], ['视图', ['id']]])
+      );
+      expect(await connector.getRelationSummaries!('销售', 'view')).toEqual([{ name: '视图', column_count: 1 }]);
       expect((await connector.getTableSchema('客户', '销售')).map((c) => c.column_name)).toEqual(['id', '名称']);
       expect((await connector.getTableIndexes('客户', '销售')).map((i) => i.index_name)).toEqual(['主键']);
       expect(await connector.getTableComment!('客户', '销售')).toBe('客户表');
+      expect(await connector.getRelationSummaries!('销售', 'table')).toEqual([
+        { name: '客户', column_count: 2, comment: '客户表' },
+      ]);
+      expect(await connector.getTableCounts!(['销售', 'missing'])).toEqual(new Map([['销售', 1]]));
       expect(await connector.getStoredProcedures('销售')).toEqual(['过程']);
+      expect(await connector.getRoutineSummaries!('销售', 'procedure')).toEqual([
+        { name: '过程', type: 'procedure', language: 'sql' },
+      ]);
       expect(await connector.getStoredProcedureDetail('过程', '销售')).toMatchObject({
         procedure_name: '过程',
         parameter_list: '@id IN int',
@@ -520,6 +531,10 @@ describe('SQL Server Connector Integration Tests', () => {
       await execute('CREATE INDEX index_include_cover ON index_include (b, a) INCLUDE (d, c)');
       try {
         const indexes = await sqlServerTest.connector.getTableIndexes('index_include', 'dbo');
+        const names = await sqlServerTest.connector.getIndexNames!('dbo', ['index_include', 'users', 'missing']);
+        expect(names.get('index_include')).toEqual(indexes.map(index => index.index_name));
+        expect(names.get('users')).toEqual((await sqlServerTest.connector.getTableIndexes('users')).map(index => index.index_name));
+        expect(names.has('missing')).toBe(false);
         expect(indexes.find((i) => i.index_name === 'index_include_cover')).toEqual({
           index_name: 'index_include_cover',
           column_names: ['b', 'a'],
@@ -542,6 +557,9 @@ describe('SQL Server Connector Integration Tests', () => {
         END
       `);
       try {
+        expect(await sqlServerTest.connector.getRoutineSummaries!('dbo', 'function')).toContainEqual({
+          name: 'add_tax', type: 'function', language: 'sql', return_type: 'decimal',
+        });
         expect(await sqlServerTest.connector.getStoredProcedureDetail('add_tax', 'dbo')).toMatchObject({
           procedure_type: 'function',
           parameter_list: '@price IN decimal, @rate IN decimal',

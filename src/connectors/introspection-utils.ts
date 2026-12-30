@@ -1,5 +1,35 @@
 import type { TableIndex } from "./interface.js";
 
+/** Preserve the catalog order of each table's columns or indexes. */
+export function groupMemberNames(
+  rows: readonly { table_name: string; name: string }[],
+  tables?: readonly string[]
+): Map<string, string[]> {
+  // A single table filter may use different casing on case-insensitive servers.
+  // For multi-table batches the names already come from discovery.
+  if (tables?.length === 1 && rows.length) return new Map([[tables[0], rows.map(row => row.name)]]);
+  const groups = new Map<string, string[]>();
+  for (const { table_name, name } of rows) {
+    const names = groups.get(table_name);
+    if (names) names.push(name);
+    else groups.set(table_name, [name]);
+  }
+  return groups;
+}
+
+export interface RelationRow {
+  TABLE_NAME: string;
+  TABLE_TYPE: string;
+}
+
+/** Keep catalog order within each group for table-first column searches. */
+export function groupRelations(rows: RelationRow[]) {
+  const tables: string[] = [];
+  const views: string[] = [];
+  for (const row of rows) (row.TABLE_TYPE === "VIEW" ? views : tables).push(row.TABLE_NAME);
+  return { tables, views };
+}
+
 /**
  * One row of a catalog query that lists an index a column at a time.
  */

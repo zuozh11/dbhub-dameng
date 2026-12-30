@@ -13,25 +13,13 @@
  */
 
 import { isUtf8 } from "node:buffer";
+import { hexBytes } from "../../utils/binary.js";
 import { jsonInteger } from "../../utils/json-numbers.js";
-import { REDIS_ROW_CAPPED_COMMANDS } from "../../utils/redis-command-policy.js";
+import { redisCommandSpec } from "../../utils/redis-command-policy.js";
 
-/**
- * Where a command's reply holds a map, which arrives as a flat list and
- * cannot be told from an array: 0 for the reply itself, 1 for each of its
- * elements. A map elsewhere (XINFO STREAM ... FULL nests them) stays the list
- * Redis sent.
- */
-const MAP_REPLY_DEPTH: Readonly<Record<string, 0 | 1>> = {
-  HGETALL: 0,
-  "XINFO STREAM": 0,
-  "XINFO GROUPS": 1,
-  "XINFO CONSUMERS": 1,
-};
-
-/** One string reply: text when it is valid UTF-8, otherwise 0x-prefixed hex. */
-export function convertBytes(bytes: Buffer): string {
-  return isUtf8(bytes) ? bytes.toString("utf8") : `0x${bytes.toString("hex")}`;
+/** Keep invalid UTF-8 distinct from text, including text that looks like hex. */
+export function utf8(bytes: Buffer): string | undefined {
+  return isUtf8(bytes) ? bytes.toString() : undefined;
 }
 
 /** Convert a reply value, leaving a map as the flat list it arrived as. */
@@ -40,7 +28,7 @@ export function convertReply(reply: unknown): unknown {
     return null;
   }
   if (Buffer.isBuffer(reply)) {
-    return convertBytes(reply);
+    return utf8(reply) ?? hexBytes(reply);
   }
   if (typeof reply === "string") return jsonInteger(reply);
   if (typeof reply === "number") {
@@ -58,7 +46,7 @@ export function convertReply(reply: unknown): unknown {
  * are the same. Otherwise the list of names and values: an object could not
  * keep a field named by the byte ff apart from one named by the text "0xff".
  */
-function convertMap(flat: unknown): unknown {
+export function convertMap(flat: unknown): unknown {
   if (!Array.isArray(flat) || flat.length % 2 !== 0) {
     return convertReply(flat);
   }
@@ -66,13 +54,8 @@ function convertMap(flat: unknown): unknown {
   const names = new Set<string>();
   for (let i = 0; i < flat.length; i += 2) {
     const name = flat[i];
-    if (!Buffer.isBuffer(name) || !isUtf8(name)) {
-      return convertReply(flat);
-    }
-    const text = name.toString("utf8");
-    if (names.has(text)) {
-      return convertReply(flat);
-    }
+    const text = Buffer.isBuffer(name) ? utf8(name) : undefined;
+    if (text === undefined || names.has(text)) return convertReply(flat);
     names.add(text);
     entries.push([text, convertReply(flat[i + 1])]);
   }
@@ -92,11 +75,11 @@ export interface ShapedReply {
  * @param commandName The name as redisCommandName gives it
  */
 export function shapeReply(commandName: string, reply: unknown, maxRows?: number): ShapedReply {
-  const mapDepth = MAP_REPLY_DEPTH[commandName];
+  const { capped, mapDepth } = redisCommandSpec(commandName) ?? {};
   let raw = reply;
   let truncated = false;
 
-  if (maxRows !== undefined && REDIS_ROW_CAPPED_COMMANDS.has(commandName) && Array.isArray(raw)) {
+  if (capped && maxRows !== undefined && Array.isArray(raw)) {
     // A map is two list elements a field
     const limit = mapDepth === 0 ? maxRows * 2 : maxRows;
     if (raw.length > limit) {
