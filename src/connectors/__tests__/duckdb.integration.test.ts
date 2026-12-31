@@ -58,6 +58,8 @@ class DuckDBIntegrationTest extends IntegrationTestBase<DuckDBTestFile> {
           nullDate: "NULL::DATE",
         },
       },
+      // The catalog is searched by the stored spelling, so no other one finds a table.
+      catalog: { schema: "main", table: "users", view: "name_list" },
       sessionState: [
         {
           state: "a setting",
@@ -113,6 +115,7 @@ class DuckDBIntegrationTest extends IntegrationTestBase<DuckDBTestFile> {
         total DECIMAL(10,2),
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
       );
+      CREATE VIEW IF NOT EXISTS name_list AS SELECT id, name FROM users;
       `,
       {}
     );
@@ -353,6 +356,29 @@ describe("DuckDB Connector Integration Tests", () => {
         expect(await c.getColumnNames("main", ["a'b", "v"])).toEqual(new Map([
           ["a'b", ["z", "a"]], ["v", ["a", "z"]],
         ]));
+        expect(query).toHaveBeenCalledOnce();
+      } finally {
+        query.mockRestore();
+      }
+    });
+
+    it("reads column details for selected tables and views in one query, as it reads each alone", async () => {
+      const c = await open("duckdb:///:memory:", `
+        CREATE TABLE "a'b" (z INT NOT NULL DEFAULT 7, a VARCHAR);
+        COMMENT ON COLUMN "a'b".a IS 'Note';
+        CREATE TABLE omitted (a INT);
+        CREATE VIEW v AS SELECT a, z FROM "a'b";
+      `);
+      const alone = { "a'b": await c.getTableSchema("a'b", "main"), v: await c.getTableSchema("v", "main") };
+      expect(alone["a'b"]).toEqual([
+        { column_name: "z", data_type: "INTEGER", is_nullable: "NO", column_default: "7", description: null },
+        { column_name: "a", data_type: "VARCHAR", is_nullable: "YES", column_default: null, description: "Note" },
+      ]);
+      const { DuckDBConnection } = await import("@duckdb/node-api");
+      const query = vi.spyOn(DuckDBConnection.prototype, "runAndReadAll");
+      try {
+        expect(await c.getColumns("main", [])).toEqual(new Map());
+        expect(await c.getColumns("main", ["a'b", "missing", "v"])).toEqual(new Map(Object.entries(alone)));
         expect(query).toHaveBeenCalledOnce();
       } finally {
         query.mockRestore();

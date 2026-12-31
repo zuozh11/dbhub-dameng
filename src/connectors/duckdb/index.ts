@@ -46,7 +46,7 @@ import type {
   ExecuteOptions,
   ConnectorConfig,
 } from "../interface.js";
-import { groupMemberNames, groupRelations } from "../introspection-utils.js";
+import { groupRelations, keyByRequested } from "../introspection-utils.js";
 import { toTimeoutMs } from "../../utils/timeout.js";
 import { MASK } from "../../utils/credential-redaction.js";
 import { assertDSNScheme } from "../../utils/dsn-obfuscate.js";
@@ -622,43 +622,48 @@ export class DuckDBConnector implements Connector {
     });
   }
 
-  async getTableSchema(tableName: string, schema?: string): Promise<TableColumn[]> {
-    return this.readCatalog({ schema, name: tableName }, async (query) => {
-      const rows = await query(
-        `SELECT column_name, data_type, is_nullable, column_default, comment
-         FROM duckdb_columns()
-         WHERE ${CATALOG_SCOPE} AND table_name = $2
-         ORDER BY column_index`
-      );
-      return rows.map((row) => ({
-        column_name: String(row.column_name),
-        data_type: String(row.data_type),
-        is_nullable: row.is_nullable ? "YES" : "NO",
-        column_default: (row.column_default as string | null) ?? null,
-        description: (row.comment as string | null) || null,
-      }));
+  /** Run a catalog query for these relations: `$1` is the schema, then a numbered parameter per name. */
+  private relationRows(sql: (filter: string) => string, schema: string, relations: readonly string[]) {
+    return this.serialize(async () => {
+      const filter = `IN (${relations.map((_, i) => `$${i + 2}`).join(", ")})`;
+      const rows = await this.query(sql(filter), [schema || null, ...relations]);
+      return rows.map((row) => ({ ...row, table_name: String(row.table_name) }));
     });
+  }
+
+  async getColumns(schema: string, relations: readonly string[]) {
+    if (!relations.length) return new Map<string, TableColumn[]>();
+    const rows = await this.relationRows((filter) => `
+      SELECT table_name, column_name, data_type, is_nullable, column_default, comment
+      FROM duckdb_columns()
+      WHERE ${CATALOG_SCOPE} AND table_name ${filter}
+      ORDER BY table_name, column_index`, schema, relations);
+    return keyByRequested(rows, relations, (row: Record<string, unknown>): TableColumn => ({
+      column_name: String(row.column_name),
+      data_type: String(row.data_type),
+      is_nullable: row.is_nullable ? "YES" : "NO",
+      column_default: (row.column_default as string | null) ?? null,
+      description: (row.comment as string | null) || null,
+    }));
+  }
+
+  async getTableSchema(tableName: string, schema?: string): Promise<TableColumn[]> {
+    return (await this.getColumns(schema ?? "", [tableName])).get(tableName) ?? [];
   }
 
   async getColumnNames(schema: string, tables: readonly string[]) {
-    return this.memberNames(schema, tables, "column");
+    if (!tables.length) return new Map<string, string[]>();
+    const rows = await this.relationRows((filter) => `
+      SELECT table_name, column_name FROM duckdb_columns()
+      WHERE ${CATALOG_SCOPE} AND table_name ${filter}
+      ORDER BY table_name, column_index`, schema, tables);
+    return keyByRequested(rows, tables, (row: Record<string, unknown>) => String(row.column_name));
   }
 
   async getIndexNames(schema: string, tables: readonly string[]) {
-    return this.memberNames(schema, tables, "index");
-  }
-
-  private async memberNames(schema: string, tables: readonly string[], kind: "column" | "index") {
     if (!tables.length) return new Map<string, string[]>();
-    return this.serialize(async () => {
-      const filter = `IN (${tables.map((_, i) => `$${i + 2}`).join(", ")})`;
-      const sql = kind === "index" ? DuckDBConnector.indexSql(filter, true) : `
-        SELECT table_name, column_name FROM duckdb_columns()
-        WHERE ${CATALOG_SCOPE} AND table_name ${filter}
-        ORDER BY table_name, column_index`;
-      const rows = await this.query(sql, [schema || null, ...tables]);
-      return groupMemberNames(rows.map(row => ({ table_name: String(row.table_name), name: String(row[`${kind}_name`]) })));
-    });
+    const rows = await this.relationRows((filter) => DuckDBConnector.indexSql(filter, true), schema, tables);
+    return keyByRequested(rows, tables, (row: Record<string, unknown>) => String(row.index_name));
   }
 
   async getTableIndexes(tableName: string, schema?: string): Promise<TableIndex[]> {

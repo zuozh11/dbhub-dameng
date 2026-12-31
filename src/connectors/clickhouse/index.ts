@@ -15,7 +15,7 @@ import type {
   HealthCheckResult,
 } from "../interface.js";
 import { getDefaultPortForType } from "../databases.js";
-import { groupMemberNames, groupRelations, type RelationRow } from "../introspection-utils.js";
+import { groupRelations, keyByRequested, type RelationRow } from "../introspection-utils.js";
 import { computeHitRatioPct } from "../health-check-utils.js";
 import { getApplicationName } from "../../utils/app-identity.js";
 import { SafeURL, bracketIPv6 } from "../../utils/safe-url.js";
@@ -307,29 +307,32 @@ export class ClickHouseConnector implements Connector {
   }
 
   async getColumnNames(schema: string, tables: readonly string[]) {
+    if (!tables.length) return new Map<string, string[]>();
     const rows = await this.catalog<{ table_name: string; name: string }>(
       `SELECT table AS table_name, name FROM system.columns
        WHERE database = {database:String} AND table IN {tables:Array(String)}
        ORDER BY table, position`,
       { database: this.databaseOrDefault(schema), tables }
     );
-    return groupMemberNames(rows);
+    return keyByRequested(rows, tables, (row) => row.name);
   }
 
-  async getTableSchema(tableName: string, schema?: string): Promise<TableColumn[]> {
+  async getColumns(schema: string, relations: readonly string[]) {
+    if (!relations.length) return new Map<string, TableColumn[]>();
     const rows = await this.catalog<{
+      table_name: string;
       name: string;
       type: string;
       default_kind: string;
       default_expression: string;
       comment: string;
     }>(
-      `SELECT name, type, default_kind, default_expression, comment FROM system.columns
-       WHERE database = {database:String} AND table = {table:String}
-       ORDER BY position`,
-      { database: this.databaseOrDefault(schema), table: tableName }
+      `SELECT table AS table_name, name, type, default_kind, default_expression, comment FROM system.columns
+       WHERE database = {database:String} AND table IN {tables:Array(String)}
+       ORDER BY table, position`,
+      { database: this.databaseOrDefault(schema), tables: relations }
     );
-    return rows.map((row) => ({
+    return keyByRequested(rows, relations, (row): TableColumn => ({
       column_name: row.name,
       data_type: row.type,
       // Nullability is part of the type: Nullable(T), or LowCardinality(Nullable(T)).
@@ -337,6 +340,10 @@ export class ClickHouseConnector implements Connector {
       column_default: ClickHouseConnector.formatDefault(row.default_kind, row.default_expression),
       description: row.comment || null,
     }));
+  }
+
+  async getTableSchema(tableName: string, schema?: string): Promise<TableColumn[]> {
+    return (await this.getColumns(schema ?? "", [tableName])).get(tableName) ?? [];
   }
 
   /**
@@ -366,6 +373,8 @@ export class ClickHouseConnector implements Connector {
   }
 
   async getIndexNames(schema: string, tables: readonly string[]) {
+    if (!tables.length) return new Map<string, string[]>();
+    // A table's keys and its skipping indexes are in two system tables.
     const params = { database: this.databaseOrDefault(schema), tables };
     const [keys, skipping] = await Promise.all([
       this.catalog<{ name: string; primary_key: string; sorting_key: string }>(
@@ -380,7 +389,7 @@ export class ClickHouseConnector implements Connector {
         params
       ),
     ]);
-    const names = groupMemberNames(skipping);
+    const names = keyByRequested(skipping, tables, (row) => row.name);
     for (const { name, primary_key, sorting_key } of keys) {
       const keyNames = this.tableIndexes(primary_key, sorting_key, []).map(index => index.index_name);
       if (keyNames.length) names.set(name, keyNames.concat(names.get(name) ?? []));

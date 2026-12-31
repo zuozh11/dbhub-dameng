@@ -242,6 +242,8 @@ describe('ClickHouse Connector Integration Tests', () => {
   clickhouseTest.createMaxRowsTests();
   clickhouseTest.createReadonlyBackstopTests();
   clickhouseTest.createSessionStateTests();
+  // Names are case-sensitive here, so no other spelling finds a table.
+  clickhouseTest.createCatalogContractTests({ schema: APP_DATABASE, table: 'events', view: 'active_users' });
 
   // The limit on a connect ends where the init script starts (the stall
   // contract above checks that it holds until then).

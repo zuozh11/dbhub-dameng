@@ -14,7 +14,7 @@ import type {
 } from "../interface.js";
 import { DATABASES } from "../databases.js";
 import { cacheFromReads, connectionMetrics } from "../health-check-utils.js";
-import { groupIndexColumns, groupMemberNames, groupRelations, type RelationRow } from "../introspection-utils.js";
+import { groupIndexColumns, groupRelations, keyByRequested, type RelationRow } from "../introspection-utils.js";
 import { sqlServerCredentials } from "./auth.js";
 import { sqlServerOptions } from "./options.js";
 import { toTimeoutMs } from "../../utils/timeout.js";
@@ -263,37 +263,35 @@ export class SQLServerConnector implements Connector {
   }
 
   async getColumnNames(schema: string, tables: readonly string[]) {
-    return this.memberNames(schema, tables, "column");
+    if (!tables.length) return new Map<string, string[]>();
+    return this.readCatalog("column names", { schema }, async (request) => {
+      const { recordset } = await request.query<{ table_name: string; name: string }>(`
+        SELECT TABLE_NAME AS table_name, COLUMN_NAME AS name
+        FROM INFORMATION_SCHEMA.COLUMNS
+        WHERE TABLE_SCHEMA = @schema AND TABLE_NAME IN (${bindNames(request, "table", tables)})
+        ORDER BY TABLE_NAME, ORDINAL_POSITION
+      `);
+      return keyByRequested(recordset, tables, (row) => row.name);
+    });
   }
 
   async getIndexNames(schema: string, tables: readonly string[]) {
-    return this.memberNames(schema, tables, "index");
-  }
-
-  private async memberNames(schema: string, tables: readonly string[], kind: "column" | "index") {
     if (!tables.length) return new Map<string, string[]>();
-    return this.readCatalog(`${kind} names`, { schema }, async (request) => {
-      const names = bindNames(request, "table", tables);
-      const query = kind === "column" ? `
-        SELECT TABLE_NAME AS table_name, COLUMN_NAME AS name
-        FROM INFORMATION_SCHEMA.COLUMNS
-        WHERE TABLE_SCHEMA = @schema AND TABLE_NAME IN (${names})
-        ORDER BY TABLE_NAME, ORDINAL_POSITION
-      ` : `
+    return this.readCatalog("index names", { schema }, async (request) => {
+      const { recordset } = await request.query<{ table_name: string; name: string }>(`
         SELECT t.name AS table_name, i.name AS name
         FROM sys.indexes i
         JOIN sys.tables t ON i.object_id = t.object_id
         JOIN sys.schemas s ON t.schema_id = s.schema_id
-        WHERE s.name = @schema AND t.name IN (${names})
+        WHERE s.name = @schema AND t.name IN (${bindNames(request, "table", tables)})
           AND EXISTS (
             SELECT 1 FROM sys.index_columns ic
             JOIN sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id
             WHERE ic.object_id = i.object_id AND ic.index_id = i.index_id
           )
         ORDER BY t.name, i.name
-      `;
-      const { recordset } = await request.query<{ table_name: string; name: string }>(query);
-      return groupMemberNames(recordset, tables);
+      `);
+      return keyByRequested(recordset, tables, (row) => row.name);
     });
   }
 
@@ -342,10 +340,13 @@ export class SQLServerConnector implements Connector {
     });
   }
 
-  async getTableSchema(tableName: string, schema?: string): Promise<TableColumn[]> {
-    return this.readCatalog(`schema for table ${tableName}`, { tableName, schema }, async (request) => {
-      const { recordset } = await request.query<TableColumn>(`
-        SELECT c.COLUMN_NAME as    column_name,
+  async getColumns(schema: string, relations: readonly string[]) {
+    if (!relations.length) return new Map<string, TableColumn[]>();
+    const target = relations.length === 1 ? `schema for table ${relations[0]}` : "table schemas";
+    return this.readCatalog(target, { schema }, async (request) => {
+      const { recordset } = await request.query<TableColumn & { table_name: string }>(`
+        SELECT c.TABLE_NAME as     table_name,
+               c.COLUMN_NAME as    column_name,
                c.DATA_TYPE as      data_type,
                c.IS_NULLABLE as    is_nullable,
                c.COLUMN_DEFAULT as column_default,
@@ -358,12 +359,20 @@ export class SQLServerConnector implements Connector {
           ON ep.major_id = sc.object_id
           AND ep.minor_id = sc.column_id
           AND ep.name = 'MS_Description'
-        WHERE c.TABLE_NAME = @tableName
+        WHERE c.TABLE_NAME IN (${bindNames(request, "table", relations)})
           AND c.TABLE_SCHEMA = @schema
-        ORDER BY c.ORDINAL_POSITION
+        ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION
       `);
-      return recordset.map((row) => ({ ...row, description: row.description || null }));
+      return keyByRequested(
+        recordset,
+        relations,
+        ({ table_name: _, ...column }): TableColumn => ({ ...column, description: column.description || null })
+      );
     });
+  }
+
+  async getTableSchema(tableName: string, schema?: string): Promise<TableColumn[]> {
+    return (await this.getColumns(schema ?? "", [tableName])).get(tableName) ?? [];
   }
 
   async getTableComment(tableName: string, schema?: string): Promise<string | null> {

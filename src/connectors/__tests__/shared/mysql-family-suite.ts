@@ -84,6 +84,8 @@ export abstract class MySQLFamilyIntegrationTest<
           timestampMicros: new Date(2024, 2, 1, 12, 34, 56, 123).toISOString(),
         }),
       },
+      // Table names are case-sensitive on these servers, so no other spelling finds one.
+      catalog: { schema: 'testdb', table: 'users', view: 'name_list' },
       sessionState: [
         {
           state: 'the default database',
@@ -160,6 +162,8 @@ export abstract class MySQLFamilyIntegrationTest<
         price DECIMAL(10,2)
       )
     `, {});
+
+    await connector.executeSQL('CREATE OR REPLACE VIEW name_list AS SELECT id, name FROM users', {});
 
     // Add table and column comments
     await connector.executeSQL(`ALTER TABLE users COMMENT = 'Application users'`, {});

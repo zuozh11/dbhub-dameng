@@ -37,6 +37,18 @@ class PostgreSQLIntegrationTest extends IntegrationTestBase<StartedPostgreSqlCon
           nullDate: 'NULL::date',
         },
       },
+      catalog: {
+        schema: 'public',
+        table: 'users',
+        view: 'active_users',
+        // PostgreSQL cuts a name to 63 bytes, so a longer filter still matches the table.
+        respelled: {
+          create: `CREATE TABLE ${'t'.repeat(63)} (id int PRIMARY KEY, v text)`,
+          drop: `DROP TABLE ${'t'.repeat(63)}`,
+          stored: 't'.repeat(63),
+          requested: 't'.repeat(64),
+        },
+      },
       sessionState: [
         {
           state: 'the search path',
@@ -615,6 +627,7 @@ describe('PostgreSQL Connector Integration Tests', () => {
         expect(await limited.getTablesAndViews!('reports')).toEqual({ tables: [], views: [] });
         expect(await limited.getTableSchema('payroll', 'reports')).toEqual([]);
         expect(await limited.getColumnNames('reports', ['payroll'])).toEqual(new Map());
+        expect(await limited.getColumns('reports', ['payroll'])).toEqual(new Map());
       });
       expect(await connector.getViews('reports')).toEqual(['payroll']);
     });
@@ -651,6 +664,12 @@ describe('PostgreSQL Connector Integration Tests', () => {
         );
         const columns = await limited.getTableSchema('headcount', 'staffing');
         expect(columns.map((c) => c.column_name)).toEqual(['team_id']);
+        // A group of relations shows what each shows alone, and leaves out one that is not there
+        const teamId = { column_name: 'team_id', data_type: 'integer', description: null };
+        expect(await limited.getColumns('staffing', ['teams', 'missing', 'headcount'])).toEqual(new Map([
+          ['teams', [{ ...teamId, is_nullable: 'NO', column_default: '7' }]],
+          ['headcount', [{ ...teamId, is_nullable: 'YES', column_default: null }]],
+        ]));
       });
 
       const columns = await connector.getTableSchema('headcount', 'staffing');

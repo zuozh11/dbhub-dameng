@@ -1,5 +1,5 @@
 import type { RelationSummary, RoutineSummary, TableColumn, TableIndex, StoredProcedure } from "./interface.js";
-import { groupIndexColumns, groupMemberNames, groupRelations, type RelationRow } from "./introspection-utils.js";
+import { groupIndexColumns, groupRelations, keyByRequested, type RelationRow } from "./introspection-utils.js";
 import { quoteQualifiedIdentifier } from "../utils/identifier-quoter.js";
 
 /**
@@ -71,24 +71,33 @@ export async function getTablesAndViews(query: MySQLFamilyQuery, schema?: string
   return groupRelations(await listRelations(query, "both", schema));
 }
 
-export function getColumnNames(query: MySQLFamilyQuery, schema: string, tables: readonly string[]) {
-  return memberNames(query, schema, tables, "column");
-}
+/** One `?` per name, bound once and in order after the schema. */
+const placeholders = (names: readonly string[]) => names.map(() => "?").join(", ");
 
-export function getIndexNames(query: MySQLFamilyQuery, schema: string, tables: readonly string[]) {
-  return memberNames(query, schema, tables, "index");
-}
-
-async function memberNames(query: MySQLFamilyQuery, schema: string, tables: readonly string[], kind: "column" | "index") {
+export async function getColumnNames(query: MySQLFamilyQuery, schema: string, tables: readonly string[]) {
   if (!tables.length) return new Map<string, string[]>();
   const { schemaSql, params } = catalogScope(schema, ...tables);
-  const scope = `WHERE TABLE_SCHEMA = ${schemaSql} AND TABLE_NAME IN (${tables.map(() => "?").join(", ")})`;
-  const sql = kind === "column"
-    ? `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS name
-       FROM INFORMATION_SCHEMA.COLUMNS ${scope} ORDER BY TABLE_NAME, ORDINAL_POSITION`
-    : `SELECT DISTINCT TABLE_NAME AS table_name, INDEX_NAME AS name
-       FROM INFORMATION_SCHEMA.STATISTICS ${scope} ORDER BY TABLE_NAME, INDEX_NAME`;
-  return groupMemberNames(await query(sql, params), tables);
+  const rows = await query(
+    `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS name
+     FROM INFORMATION_SCHEMA.COLUMNS
+     WHERE TABLE_SCHEMA = ${schemaSql} AND TABLE_NAME IN (${placeholders(tables)})
+     ORDER BY TABLE_NAME, ORDINAL_POSITION`,
+    params
+  );
+  return keyByRequested(rows, tables, (row): string => row.name);
+}
+
+export async function getIndexNames(query: MySQLFamilyQuery, schema: string, tables: readonly string[]) {
+  if (!tables.length) return new Map<string, string[]>();
+  const { schemaSql, params } = catalogScope(schema, ...tables);
+  const rows = await query(
+    `SELECT DISTINCT TABLE_NAME AS table_name, INDEX_NAME AS name
+     FROM INFORMATION_SCHEMA.STATISTICS
+     WHERE TABLE_SCHEMA = ${schemaSql} AND TABLE_NAME IN (${placeholders(tables)})
+     ORDER BY TABLE_NAME, INDEX_NAME`,
+    params
+  );
+  return keyByRequested(rows, tables, (row): string => row.name);
 }
 
 export function getTableIndexes(query: MySQLFamilyQuery, tableName: string, schema?: string): Promise<TableIndex[]> {
@@ -112,21 +121,29 @@ export function getTableIndexes(query: MySQLFamilyQuery, tableName: string, sche
   });
 }
 
-export function getTableSchema(query: MySQLFamilyQuery, tableName: string, schema?: string): Promise<TableColumn[]> {
+export function getColumns(query: MySQLFamilyQuery, schema: string, relations: readonly string[]) {
   return readCatalog("table schema", async () => {
-    const { schemaSql, params } = catalogScope(schema, tableName);
+    if (!relations.length) return new Map<string, TableColumn[]>();
+    const { schemaSql, params } = catalogScope(schema, ...relations);
     const rows = await query(
-      `SELECT COLUMN_NAME AS column_name, DATA_TYPE AS data_type,
+      `SELECT TABLE_NAME AS table_name, COLUMN_NAME AS column_name, DATA_TYPE AS data_type,
               IS_NULLABLE AS is_nullable, COLUMN_DEFAULT AS column_default,
               COLUMN_COMMENT AS description
        FROM INFORMATION_SCHEMA.COLUMNS
-       WHERE TABLE_SCHEMA = ${schemaSql} AND TABLE_NAME = ?
-       ORDER BY ORDINAL_POSITION`,
+       WHERE TABLE_SCHEMA = ${schemaSql} AND TABLE_NAME IN (${placeholders(relations)})
+       ORDER BY TABLE_NAME, ORDINAL_POSITION`,
       params
     );
-
-    return rows.map((row) => ({ ...row, description: row.description || null }));
+    return keyByRequested(
+      rows,
+      relations,
+      ({ table_name: _, ...column }): TableColumn => ({ ...column, description: column.description || null })
+    );
   });
+}
+
+export async function getTableSchema(query: MySQLFamilyQuery, tableName: string, schema?: string): Promise<TableColumn[]> {
+  return (await getColumns(query, schema ?? "", [tableName])).get(tableName) ?? [];
 }
 
 // VIEW is a catalog marker, but other text can explain why a view is invalid.

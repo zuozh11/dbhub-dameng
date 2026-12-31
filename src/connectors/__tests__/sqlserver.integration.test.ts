@@ -54,6 +54,18 @@ class SQLServerIntegrationTest extends IntegrationTestBase<SQLServerTestContaine
       // own: the SET options and temporary tables of that scope end with it.
       // The database a USE switched to and the context info outlast it, so a
       // later caller's unqualified names resolve in the database it was left in.
+      catalog: {
+        schema: 'dbo',
+        table: 'users',
+        view: 'name_list',
+        // Names are case-insensitive under the server's default collation.
+        respelled: {
+          create: 'CREATE TABLE catalog_case_probe (id INT PRIMARY KEY, v INT)',
+          drop: 'DROP TABLE catalog_case_probe',
+          stored: 'catalog_case_probe',
+          requested: 'CATALOG_CASE_PROBE',
+        },
+      },
       sessionState: [
         {
           state: 'the current database',
@@ -118,6 +130,8 @@ class SQLServerIntegrationTest extends IntegrationTestBase<SQLServerTestContaine
         age INT
       )
     `, {});
+
+    await connector.executeSQL('CREATE VIEW name_list AS SELECT id, name FROM users', {});
 
     // Create orders table
     await connector.executeSQL(`
